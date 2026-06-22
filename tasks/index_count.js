@@ -1,0 +1,285 @@
+// Compare destination against source index catalogs.
+// Injected by Go runner: SOURCE_URI, DEST_URI
+// Optional (set at top if you want different behavior):
+//   var VERBOSITY = "impacted"; // "summary" | "impacted" | "full"
+//   var MAX_NS_SUMMARY = 10;
+//   var MAX_INDEXES_PER_NS = 3;
+//   var INCLUDE_NAMES = false;
+
+(function () {
+  "use strict";
+
+  // Defaults if not provided
+  if (typeof VERBOSITY === "undefined") var VERBOSITY = "summary"; // leave as "summary" if you want lean JSON
+  if (typeof MAX_NS_SUMMARY === "undefined") var MAX_NS_SUMMARY = 1000; // big enough to cover ALL impacted namespaces
+  if (typeof MAX_INDEXES_PER_NS === "undefined") var MAX_INDEXES_PER_NS = 5;  // how many missing names to show per namespace (CSV sample)
+  if (typeof INCLUDE_NAMES === "undefined") var INCLUDE_NAMES = false;  // names arrays in perNamespace (not used by CSV)
+
+  function stableStringify(obj) {
+    if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
+    if (Array.isArray(obj)) return "[" + obj.map(stableStringify).join(",") + "]";
+    const keys = Object.keys(obj).sort();
+    const kv = keys.map(k => JSON.stringify(k) + ":" + stableStringify(obj[k]));
+    return "{" + kv.join(",") + "}";
+  }
+
+  function safeConnect(uri) {
+    try { return new Mongo(uri); }
+    catch (e) { return { __error: "Connection failed: " + e.message }; }
+  }
+
+  function topologyInfo(conn) {
+    if (conn && conn.__error) return { type: "unknown", error: conn.__error };
+    try {
+      const admin = conn.getDB("admin");
+      let h = null;
+      try { h = admin.runCommand({ hello: 1 }); } catch (_) {}
+      if (!h || h.ok !== 1) {
+        try { h = admin.runCommand({ isMaster: 1 }); } catch (_) {}
+      }
+      if (!h || h.ok !== 1) return { type: "unknown", error: "hello failed" };
+      if (h.msg === "isdbgrid" || h.isdbgrid === true) return { type: "mongos" };
+      if (h.setName) return { type: "replica_set", setName: h.setName };
+      return { type: "standalone" };
+    } catch (e) {
+      return { type: "unknown", error: e.message || String(e) };
+    }
+  }
+
+  function listDbNames(conn) {
+    const admin = conn.getDB("admin");
+    const res = admin.runCommand({ listDatabases: 1, nameOnly: true });
+    if (!res || res.ok !== 1) {
+      throw new Error("listDatabases failed: " + (res && res.errmsg ? res.errmsg : "unknown error"));
+    }
+    return (res.databases || [])
+      .map(d => d.name)
+      .filter(n => n !== "admin" && n !== "config" && n !== "local");
+  }
+
+  function listUserCollections(db) {
+    const infos = db.getCollectionInfos({});
+    return infos.map(i => i.name).filter(n => !n.startsWith("system."));
+  }
+
+  function indexSignature(idx) {
+    const keyPairs = [];
+    for (const k of Object.keys(idx.key)) keyPairs.push([k, idx.key[k]]);
+    const opts = {};
+    const optNames = [
+      "unique", "sparse", "hidden", "expireAfterSeconds",
+      "partialFilterExpression", "collation",
+      "wildcardProjection", "weights",
+      "default_language", "language_override",
+      "textIndexVersion"
+    ];
+    for (const n of optNames) if (Object.prototype.hasOwnProperty.call(idx, n)) opts[n] = idx[n];
+    return stableStringify({ key: keyPairs, opts });
+  }
+
+  // Returns a catalog plus non-fatal collection/db errors.
+  function collectIndexCatalog(conn) {
+    const catalog = {};
+    const errors = [];
+    const dbNames = listDbNames(conn);
+    dbNames.forEach(dbName => {
+      const db = conn.getDB(dbName);
+      let colls = [];
+      try {
+        colls = listUserCollections(db);
+      } catch (e) {
+        errors.push({ scope: "database", database: dbName, error: e.message || String(e) });
+        return;
+      }
+      colls.forEach(cn => {
+        const ns = dbName + "." + cn;
+        let specs = [];
+        try {
+          specs = db.getCollection(cn).getIndexes();
+        } catch (e) {
+          catalog[ns] = { count: 0, bySig: {}, names: [], hadError: true, error: e.message || String(e) };
+          errors.push({ scope: "collection", namespace: ns, error: e.message || String(e) });
+          return;
+        }
+        const bySig = {};
+        const names = [];
+        specs.forEach(idx => {
+          const sig = indexSignature(idx);
+          bySig[sig] = idx.name || "<noname>";
+          names.push(idx.name || "<noname>");
+        });
+        catalog[ns] = { count: specs.length, bySig, names };
+      });
+    });
+    return { catalog, errors };
+  }
+
+  function isImpacted(rec) {
+    return rec.countsDiffer || rec.hadError || ((rec.missingOnDestination || []).length > 0);
+  }
+
+  const sourceConn = safeConnect(SOURCE_URI);
+  const destConn   = safeConnect(DEST_URI);
+
+  if (sourceConn && sourceConn.__error) {
+    print(JSON.stringify({ task: "index_count_compare", status: "ERROR", message: sourceConn.__error }));
+    return;
+  }
+  if (destConn && destConn.__error) {
+    print(JSON.stringify({ task: "index_count_compare", status: "ERROR", message: destConn.__error }));
+    return;
+  }
+
+  try {
+    const srcTopology = topologyInfo(sourceConn);
+    const dstTopology = topologyInfo(destConn);
+    const srcResult = collectIndexCatalog(sourceConn);
+    const dstResult = collectIndexCatalog(destConn);
+    const src = srcResult.catalog;
+    const dst = dstResult.catalog;
+
+    // UNION of namespaces (to catch dest-only and source-only)
+    const nsSet = new Set([...Object.keys(src), ...Object.keys(dst)]);
+    const namespaces = Array.from(nsSet).sort();
+
+    let impacted = 0, onlyOnSource = 0, onlyOnDestination = 0, totalSourceIndexes = 0, totalDestinationIndexes = 0, totalMissing = 0, totalExtra = 0, namespacesWithErrors = 0;
+
+    const perNsAll = {};
+    namespaces.forEach(ns => {
+      const s = src[ns] || { count: 0, bySig: {}, names: [] };
+      const d = dst[ns] || { count: 0, bySig: {}, names: [] };
+
+      const existsOnSource = Object.prototype.hasOwnProperty.call(src, ns);
+      const existsOnDest   = Object.prototype.hasOwnProperty.call(dst, ns);
+      totalSourceIndexes += s.count;
+      totalDestinationIndexes += d.count;
+
+      const missingOnDest = [];
+      for (const sig in s.bySig) if (!Object.prototype.hasOwnProperty.call(d.bySig, sig)) missingOnDest.push(s.bySig[sig]);
+
+      const extraOnDest = [];
+      for (const sig in d.bySig) if (!Object.prototype.hasOwnProperty.call(s.bySig, sig)) extraOnDest.push(d.bySig[sig]);
+
+      const countsDiffer = s.count !== d.count;
+      const hadError = !!(s.hadError || d.hadError);
+
+      if (countsDiffer || missingOnDest.length > 0 || hadError) impacted++;
+      if (existsOnSource && !existsOnDest) onlyOnSource++;
+      if (!existsOnSource && existsOnDest) onlyOnDestination++;
+      totalMissing += missingOnDest.length;
+      totalExtra += extraOnDest.length;
+      if (hadError) namespacesWithErrors++;
+
+      const base = {
+        existsOnSource,
+        existsOnDestination: existsOnDest,
+        sourceCount: s.count,
+        destinationCount: d.count,
+        countsDiffer,
+        missingOnDestination: missingOnDest,
+        extraOnDestination: extraOnDest,
+        hadError,
+        errorDetail: (s.error || d.error) || undefined
+      };
+
+      if (INCLUDE_NAMES || isImpacted(base)) {
+        base.sourceIndexNames = s.names;
+        base.destinationIndexNames = d.names;
+      }
+
+      perNsAll[ns] = base;
+    });
+
+    // Build a small quickSummary for both missing destination indexes and destination-only indexes.
+    const impactedEntries = Object.entries(perNsAll)
+      .filter(([, rec]) => (rec.missingOnDestination || []).length > 0 || (rec.extraOnDestination || []).length > 0 || rec.countsDiffer || rec.hadError)
+      .sort((a, b) => {
+        const aDiff = (a[1].missingOnDestination || []).length + (a[1].extraOnDestination || []).length;
+        const bDiff = (b[1].missingOnDestination || []).length + (b[1].extraOnDestination || []).length;
+        return bDiff - aDiff;
+      });
+
+    const quickSummary = impactedEntries.slice(0, MAX_NS_SUMMARY).map(([ns, rec]) => {
+      const miss = rec.missingOnDestination || [];
+      const extra = rec.extraOnDestination || [];
+      const missingSample = miss.slice(0, MAX_INDEXES_PER_NS);
+      const extraSample = extra.slice(0, MAX_INDEXES_PER_NS);
+      return {
+        ns,
+        sourceCount: rec.sourceCount,
+        destinationCount: rec.destinationCount,
+        missingCount: miss.length,
+        missingSample,
+        moreMissing: Math.max(0, miss.length - missingSample.length),
+        extraCount: extra.length,
+        extraSample,
+        moreExtra: Math.max(0, extra.length - extraSample.length)
+      };
+    });
+
+    // Apply verbosity filter for perNamespace
+    let perNsOut = {};
+    if (VERBOSITY === "full") {
+      perNsOut = perNsAll;
+    } else if (VERBOSITY === "impacted") {
+      for (const [ns, rec] of Object.entries(perNsAll)) {
+        if (isImpacted(rec)) perNsOut[ns] = rec;
+      }
+    } else { // "summary"
+      perNsOut = {};
+    }
+
+    const hasCatalogErrors = namespacesWithErrors > 0 || srcResult.errors.length > 0 || dstResult.errors.length > 0;
+    const status = impacted > 0 || hasCatalogErrors ? "WARN" : "OK";
+    let message = "Index counts and definitions align (no missing indexes on destination).";
+    if (impacted > 0 && hasCatalogErrors) {
+      message = `Index differences found on ${impacted} namespace(s), with catalog read issues on ${namespacesWithErrors} namespace(s). Source indexes: ${totalSourceIndexes}; destination indexes: ${totalDestinationIndexes}; missing on destination: ${totalMissing}; extra on destination: ${totalExtra}. See data.quickSummary and data.errors.`;
+    } else if (impacted > 0) {
+      message = `Index differences found on ${impacted} namespace(s). Source indexes: ${totalSourceIndexes}; destination indexes: ${totalDestinationIndexes}; missing on destination: ${totalMissing}; extra on destination: ${totalExtra}. See data.quickSummary.`;
+    } else if (hasCatalogErrors) {
+      message = `Catalog read issues found while checking indexes. Source indexes read: ${totalSourceIndexes}; destination indexes read: ${totalDestinationIndexes}. See data.errors.`;
+    }
+
+    const out = {
+      task: "index_count_compare",
+      status,
+      message,
+      data: {
+        summary: {
+          namespacesChecked: namespaces.length,
+          impactedNamespaces: impacted,
+          onlyOnDestination,
+          onlyOnSource,
+          totalSourceIndexes,
+          totalDestinationIndexes,
+          totalMissingIndexes: totalMissing,
+          totalExtraIndexesOnDestination: totalExtra,
+          namespacesWithErrors,
+          verbosity: VERBOSITY,
+          maxNsInSummary: MAX_NS_SUMMARY,
+          maxIndexesPerNsInSummary: MAX_INDEXES_PER_NS
+        },
+        topology: {
+          source: srcTopology,
+          destination: dstTopology,
+          note: "For sharded clusters, use mongos URIs. A shard replica set URI only compares that shard."
+        },
+        errors: {
+          source: srcResult.errors,
+          destination: dstResult.errors
+        },
+        quickSummary,      // <= short, human-friendly list
+        perNamespace: perNsOut // <= detailed records (impacted or full/summary based on VERBOSITY)
+      }
+    };
+
+    print(JSON.stringify(out));
+
+  } catch (e) {
+    print(JSON.stringify({
+      task: "index_count_compare",
+      status: "ERROR",
+      message: e.message || String(e)
+    }));
+  }
+})();

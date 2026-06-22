@@ -1,0 +1,682 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const appVersion = "0.1.0"
+
+type TaskResult struct {
+	Task       string      `json:"task"`
+	Status     string      `json:"status"`
+	Message    string      `json:"message"`
+	Data       interface{} `json:"data,omitempty"`
+	Raw        string      `json:"raw,omitempty"`
+	ScriptFile string      `json:"scriptFile,omitempty"`
+}
+type JSONReport struct {
+	PreCutoverVersion string       `json:"preCutoverVersion"`
+	Results           []TaskResult `json:"results"`
+}
+
+// ---------------- Logger (plain text) ----------------
+
+type TextLogger struct {
+	mu   sync.Mutex
+	f    *os.File
+	Path string
+}
+
+func newTextLogger() (*TextLogger, error) {
+	path := "precutover.log"
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return &TextLogger{f: f, Path: path}, nil
+}
+func (l *TextLogger) Close() error { l.mu.Lock(); defer l.mu.Unlock(); return l.f.Close() }
+func (l *TextLogger) log(level, msg string, fields map[string]any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00")
+	kv := ""
+	if len(fields) > 0 {
+		keys := make([]string, 0, len(fields))
+		for k := range fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, kvEscape(fields[k])))
+		}
+		kv = " " + strings.Join(parts, " ")
+	}
+	line := fmt.Sprintf("%s %-5s %s%s\n", ts, strings.ToUpper(level), msg, kv)
+	l.f.WriteString(line)
+}
+func kvEscape(v any) string {
+	s := fmt.Sprintf("%v", v)
+	if strings.ContainsAny(s, " \t") {
+		return fmt.Sprintf("%q", s)
+	}
+	return s
+}
+func (l *TextLogger) Info(msg string, f map[string]any)  { l.log("INFO", msg, f) }
+func (l *TextLogger) Debug(msg string, f map[string]any) { l.log("DEBUG", msg, f) }
+func (l *TextLogger) Warn(msg string, f map[string]any)  { l.log("WARN", msg, f) }
+func (l *TextLogger) Error(msg string, f map[string]any) { l.log("ERROR", msg, f) }
+
+// ---------------- Helpers ----------------
+
+func sanitizeURI(u string) string {
+	i := strings.Index(u, "://")
+	if i == -1 {
+		return u
+	}
+	j := strings.Index(u[i+3:], "@")
+	if j == -1 {
+		return u
+	}
+	prefix := u[:i+3]
+	rest := u[i+3:]
+	at := j
+	return prefix + "***:***@" + rest[at+1:]
+}
+func sanitizeArgValueIfURI(s string) string {
+	if strings.HasPrefix(s, "mongodb://") || strings.HasPrefix(s, "mongodb+srv://") {
+		return sanitizeURI(s)
+	}
+	return s
+}
+
+// Matches mongodb:// or mongodb+srv:// URIs embedded anywhere in free-form text
+// (e.g. inside task error messages echoed back from mongosh). Used to scrub
+// credentials before persisting task output to logs, JSON, or CSV.
+var embeddedURIRe = regexp.MustCompile(`mongodb(?:\+srv)?://[^\s"']+`)
+
+func scrubURIs(s string) string {
+	if s == "" {
+		return s
+	}
+	return embeddedURIRe.ReplaceAllStringFunc(s, sanitizeURI)
+}
+func readDirJS(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, e := range ents {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".js") {
+			files = append(files, filepath.Join(dir, e.Name()))
+		}
+	}
+	sort.Strings(files)
+	return files, nil
+}
+func writeJSON(path string, v any) error {
+	if path == "" {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		return enc.Encode(v)
+	}
+	bs, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, bs, 0o644)
+}
+func dig(m any, keys ...string) any {
+	cur := m
+	for _, k := range keys {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = obj[k]
+	}
+	return cur
+}
+func toInt(v any) int {
+	switch t := v.(type) {
+	case int:
+		return t
+	case int64:
+		return int(t)
+	case float64:
+		return int(t)
+	case json.Number:
+		i, _ := t.Int64()
+		return int(i)
+	default:
+		return 0
+	}
+}
+func itoaInt(v any) string {
+	switch t := v.(type) {
+	case int:
+		return fmt.Sprintf("%d", t)
+	case int64:
+		return fmt.Sprintf("%d", t)
+	case float64:
+		return fmt.Sprintf("%d", int(t))
+	case json.Number:
+		i, _ := t.Int64()
+		return fmt.Sprintf("%d", i)
+	default:
+		return "0"
+	}
+}
+
+// --------- JSON extraction from noisy stdout ----------
+
+func extractFirstJSONObject(s string) string {
+	start := strings.IndexByte(s, '{')
+	if start == -1 {
+		return ""
+	}
+	inStr := false
+	esc := false
+	depth := 0
+	for i := start; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			if ch == '\\' {
+				esc = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return s[start : i+1]
+			}
+		}
+	}
+	return ""
+}
+
+// ---------------- Script execution -------------------
+
+// Per-script timeout defaults. Catalog-scanning checks legitimately take much
+// longer than the global default on large clusters (10k+ collections, deep
+// chunk topology). Used only when the user did NOT pass --exec-timeout
+// explicitly; an explicit flag value overrides every entry here.
+var perScriptTimeout = map[string]time.Duration{
+	"index_count.js":        60 * time.Minute, // getIndexes per collection across all databases
+	"chunk_distribution.js": 20 * time.Minute, // config.chunks aggregation + collStats per ns
+}
+
+// tailString returns the last n characters of s, prefixed with "..." if truncated.
+func tailString(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return "..." + s[len(s)-n:]
+}
+
+func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string, warnThreshold float64, execTimeout time.Duration) TaskResult {
+	// JSON-marshal URIs so any character (quotes, backslashes, unicode) becomes a
+	// strictly valid JS string literal — safer than fmt's %q for cross-language
+	// quoting.
+	srcLit, _ := json.Marshal(sourceURI)
+	dstLit, _ := json.Marshal(destURI)
+	eval := fmt.Sprintf(`const SOURCE_URI=%s; const DEST_URI=%s; const WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
+
+	// execTimeout == 0 means "no timeout" — use a plain cancellable context so
+	// the process is only torn down when this function returns.
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if execTimeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), execTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
+	defer cancel()
+	cmd := exec.CommandContext(ctx, mongoshPath, "--nodb", "--quiet", "--eval", eval, scriptPath)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+
+	_ = cmd.Run()
+	timedOut := ctx.Err() == context.DeadlineExceeded
+
+	rawOut := strings.TrimSpace(outBuf.String())
+	stderrTail := scrubURIs(tailString(errBuf.String(), 400))
+
+	tr := TaskResult{ScriptFile: filepath.Base(scriptPath)}
+
+	if timedOut {
+		tr = TaskResult{
+			Task:       filepath.Base(scriptPath),
+			Status:     "ERROR",
+			Message:    fmt.Sprintf("Script timed out after %s.", execTimeout),
+			ScriptFile: filepath.Base(scriptPath),
+		}
+		if stderrTail != "" {
+			tr.Message += " stderr: " + stderrTail
+		}
+		l.Error("script timeout", map[string]any{"file": scriptPath, "timeout": execTimeout.String()})
+		return tr
+	}
+
+	if rawOut != "" {
+		payload := extractFirstJSONObject(rawOut)
+		if payload == "" {
+			lines := strings.Split(rawOut, "\n")
+			for i := len(lines) - 1; i >= 0; i-- {
+				line := strings.TrimSpace(lines[i])
+				if strings.HasPrefix(line, "{") {
+					payload = line
+					break
+				}
+			}
+		}
+		if payload != "" {
+			tr.Raw = payload
+			dec := json.NewDecoder(strings.NewReader(payload))
+			dec.UseNumber()
+			if err := dec.Decode(&tr); err != nil {
+				msg := "Failed to parse script JSON output: " + err.Error()
+				if stderrTail != "" {
+					msg += " stderr: " + stderrTail
+				}
+				tr = TaskResult{Task: filepath.Base(scriptPath), Status: "ERROR",
+					Message: msg, ScriptFile: filepath.Base(scriptPath), Raw: payload}
+			}
+		} else {
+			snippet := rawOut
+			if len(snippet) > 200 {
+				snippet = snippet[:200] + "..."
+			}
+			msg := "Script did not return JSON. First bytes: " + snippet
+			if stderrTail != "" {
+				msg += " stderr: " + stderrTail
+			}
+			tr = TaskResult{Task: filepath.Base(scriptPath), Status: "ERROR",
+				Message: msg, ScriptFile: filepath.Base(scriptPath), Raw: rawOut}
+		}
+	} else {
+		msg := "mongosh produced no output"
+		if stderrTail != "" {
+			msg += "; stderr: " + stderrTail
+		}
+		tr = TaskResult{Task: filepath.Base(scriptPath), Status: "ERROR",
+			Message: msg, ScriptFile: filepath.Base(scriptPath)}
+	}
+
+	// Scrub any embedded mongodb:// URIs (e.g. echoed back inside connection
+	// errors from mongosh) before persisting to logs/JSON/CSV.
+	tr.Message = scrubURIs(tr.Message)
+	tr.Raw = scrubURIs(tr.Raw)
+
+	// If SKIP -> do not log anything about this task (per requirement)
+	if strings.ToUpper(tr.Status) == "SKIP" {
+		return tr
+	}
+
+	l.Info("run script", map[string]any{"file": scriptPath})
+	switch strings.ToUpper(tr.Status) {
+	case "OK":
+		l.Info("task result", map[string]any{"task": tr.Task, "status": tr.Status, "message": strings.TrimSpace(tr.Message)})
+	case "WARN":
+		l.Warn("task result", map[string]any{"task": tr.Task, "status": tr.Status, "message": strings.TrimSpace(tr.Message)})
+	default:
+		l.Error("task result", map[string]any{"task": tr.Task, "status": tr.Status, "message": strings.TrimSpace(tr.Message)})
+	}
+	return tr
+}
+
+// ---------------- CSV writers -----------------------
+
+func writeSummaryCSV(path string, results []TaskResult) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := csv.NewWriter(f)
+	defer w.Flush()
+	_ = w.Write([]string{"task", "status", "message"})
+	for _, r := range results {
+		_ = w.Write([]string{r.Task, r.Status, strings.ReplaceAll(strings.TrimSpace(r.Message), "\n", " ")})
+	}
+	return nil
+}
+
+func maybeWriteIndexDetailsCSV(path string, results []TaskResult) (bool, error) {
+	var idx *TaskResult
+	for i := range results {
+		if results[i].Task == "index_count_compare" {
+			idx = &results[i]
+			break
+		}
+	}
+	if idx == nil {
+		return false, nil
+	}
+	totalMissing := toInt(dig(idx.Data, "summary", "totalMissingIndexes"))
+	totalExtra := toInt(dig(idx.Data, "summary", "totalExtraIndexesOnDestination"))
+	if strings.ToUpper(idx.Status) == "OK" || (totalMissing == 0 && totalExtra == 0) {
+		return false, nil
+	}
+	if pn, ok := dig(idx.Data, "perNamespace").(map[string]any); ok && len(pn) > 0 {
+		return true, writeIndexDetailsFromPerNamespace(path, pn)
+	}
+	if qs, ok := dig(idx.Data, "quickSummary").([]any); ok && len(qs) > 0 {
+		return true, writeIndexDetailsFromQuickSummary(path, qs)
+	}
+	return false, nil
+}
+
+func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := csv.NewWriter(f)
+	defer w.Flush()
+	_ = w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"})
+	keys := make([]string, 0, len(perNs))
+	for k := range perNs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, ns := range keys {
+		rec, _ := perNs[ns].(map[string]any)
+		missingNames := []string{}
+		if arr, ok := rec["missingOnDestination"].([]any); ok {
+			for _, v := range arr {
+				if s, ok := v.(string); ok {
+					missingNames = append(missingNames, s)
+				}
+			}
+		}
+		extraNames := []string{}
+		if arr, ok := rec["extraOnDestination"].([]any); ok {
+			for _, v := range arr {
+				if s, ok := v.(string); ok {
+					extraNames = append(extraNames, s)
+				}
+			}
+		}
+		missingCount := len(missingNames)
+		sampleEnd := missingCount
+		if sampleEnd > 5 {
+			sampleEnd = 5
+		}
+		missingSample := strings.Join(missingNames[:sampleEnd], " | ")
+		more := 0
+		if missingCount > sampleEnd {
+			more = missingCount - sampleEnd
+		}
+		extraCount := len(extraNames)
+		extraSampleEnd := extraCount
+		if extraSampleEnd > 5 {
+			extraSampleEnd = 5
+		}
+		extraSample := strings.Join(extraNames[:extraSampleEnd], " | ")
+		moreExtra := 0
+		if extraCount > extraSampleEnd {
+			moreExtra = extraCount - extraSampleEnd
+		}
+		_ = w.Write([]string{
+			ns,
+			itoaInt(rec["sourceCount"]),
+			itoaInt(rec["destinationCount"]),
+			fmt.Sprintf("%d", missingCount),
+			missingSample,
+			fmt.Sprintf("%d", more),
+			fmt.Sprintf("%d", extraCount),
+			extraSample,
+			fmt.Sprintf("%d", moreExtra),
+		})
+	}
+	return nil
+}
+
+func writeIndexDetailsFromQuickSummary(path string, quick []any) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := csv.NewWriter(f)
+	defer w.Flush()
+	_ = w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"})
+	for _, row := range quick {
+		m, _ := row.(map[string]any)
+		ns, _ := m["ns"].(string)
+		missingCount := itoaInt(m["missingCount"])
+		moreMissing := itoaInt(m["moreMissing"])
+		missingSampleVals := []string{}
+		if arr, ok := m["missingSample"].([]any); ok {
+			for _, x := range arr {
+				if s, ok := x.(string); ok {
+					missingSampleVals = append(missingSampleVals, s)
+				}
+			}
+		}
+		extraCount := itoaInt(m["extraCount"])
+		moreExtra := itoaInt(m["moreExtra"])
+		extraSampleVals := []string{}
+		if arr, ok := m["extraSample"].([]any); ok {
+			for _, x := range arr {
+				if s, ok := x.(string); ok {
+					extraSampleVals = append(extraSampleVals, s)
+				}
+			}
+		}
+		missingSample := strings.Join(missingSampleVals, " | ")
+		extraSample := strings.Join(extraSampleVals, " | ")
+		_ = w.Write([]string{ns, itoaInt(m["sourceCount"]), itoaInt(m["destinationCount"]), missingCount, missingSample, moreMissing, extraCount, extraSample, moreExtra})
+	}
+	return nil
+}
+
+// --------------- Verdict + filtering ----------------
+
+func filterOutSkip(results []TaskResult) []TaskResult {
+	out := make([]TaskResult, 0, len(results))
+	for _, r := range results {
+		if strings.ToUpper(r.Status) == "SKIP" {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func printTerminalSummary(results []TaskResult, jsonPath, csvPath string, hasIndexDetails bool) {
+	total := len(results)
+	var warnCnt, errCnt int
+	var notOK []TaskResult
+	for _, r := range results {
+		switch strings.ToUpper(r.Status) {
+		case "OK":
+		case "WARN":
+			warnCnt++
+			notOK = append(notOK, r)
+		case "ERROR":
+			errCnt++
+			notOK = append(notOK, r)
+		default:
+			warnCnt++
+			notOK = append(notOK, r)
+		}
+	}
+	jsonHint := jsonPath
+	if strings.TrimSpace(jsonHint) == "" {
+		jsonHint = "(printed to stdout)"
+	}
+	csvHint := csvPath
+	if strings.TrimSpace(csvHint) == "" {
+		csvHint = "(not requested)"
+	}
+
+	if warnCnt == 0 && errCnt == 0 {
+		fmt.Printf("\n All %d checks passed. You’re good to cut over.\n", total)
+		fmt.Printf("   JSON: %s\n", jsonHint)
+		if csvPath != "" {
+			fmt.Printf("   CSV : %s\n", csvHint)
+		}
+		return
+	}
+	fmt.Printf("\n Attention: %d of %d checks need review (%d WARN, %d ERROR):\n", warnCnt+errCnt, total, warnCnt, errCnt)
+	for _, r := range notOK {
+		fmt.Printf("   - %s — %s: %s\n", r.Task, strings.ToUpper(r.Status), strings.TrimSpace(r.Message))
+	}
+	fmt.Printf("\nSee details:\n   JSON report : %s\n", jsonHint)
+	if csvPath != "" {
+		fmt.Printf("   Summary CSV : %s\n", csvHint)
+	}
+	if hasIndexDetails {
+		fmt.Printf("   Index CSV   : index_details.csv\n")
+	}
+}
+
+// ------------------------------ main ----------------
+
+func main() {
+	sourceURI := flag.String("source-uri", "", "MongoDB connection string for source (optional for some tasks)")
+	destURI := flag.String("dest-uri", "", "MongoDB connection string for destination")
+	scriptsDir := flag.String("scripts-dir", "./tasks", "Directory with task .js files")
+	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
+	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
+	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
+	execTimeout := flag.Duration("exec-timeout", 5*time.Minute, "Per-script execution timeout (e.g. 30s, 2m, 10m). 0 disables the timeout. When unset, per-script defaults apply for known catalog-heavy checks.")
+	flag.Parse()
+
+	// Detect whether the user passed --exec-timeout explicitly. If yes, the flag
+	// value overrides per-script defaults; if not, known long-running scripts
+	// pick up their tuned defaults from perScriptTimeout.
+	execTimeoutExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "exec-timeout" {
+			execTimeoutExplicit = true
+		}
+	})
+
+	if *warnThreshold <= 0 || *warnThreshold >= 1 {
+		fmt.Fprintf(os.Stderr, "ERROR --warn-threshold must be in (0,1); got %v\n", *warnThreshold)
+		os.Exit(2)
+	}
+	if *execTimeout < 0 {
+		fmt.Fprintf(os.Stderr, "ERROR --exec-timeout must be >= 0 (0 disables the timeout); got %v\n", *execTimeout)
+		os.Exit(2)
+	}
+
+	logger, err := newTextLogger()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR creating logger: %v\n", err)
+		os.Exit(1)
+	}
+	defer logger.Close()
+
+	fmt.Printf("Logging to %s\n", logger.Path)
+	logger.Info("starting precutover", map[string]any{
+		"version": appVersion, "scriptsDir": *scriptsDir, "warnThreshold": *warnThreshold,
+		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "logFile": logger.Path,
+	})
+	logger.Debug("uris", map[string]any{"source": sanitizeURI(*sourceURI), "destination": sanitizeURI(*destURI)})
+
+	mongoshPath, err := exec.LookPath("mongosh")
+	if err != nil {
+		logger.Error("mongosh not found", map[string]any{"error": err.Error()})
+		fmt.Fprintln(os.Stderr, "mongosh not found")
+		os.Exit(1)
+	}
+
+	files, err := readDirJS(*scriptsDir)
+	if err != nil {
+		logger.Error("scripts discovery failed", map[string]any{"dir": *scriptsDir, "error": err.Error()})
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+	logger.Debug("discovered scripts", map[string]any{"count": len(files)})
+
+	var results []TaskResult
+	for _, f := range files {
+		t := *execTimeout
+		if !execTimeoutExplicit {
+			if override, ok := perScriptTimeout[filepath.Base(f)]; ok {
+				t = override
+			}
+		}
+		tr := runScript(logger, mongoshPath, f, *sourceURI, *destURI, *warnThreshold, t)
+		tr.ScriptFile = filepath.Join(*scriptsDir, filepath.Base(f))
+		results = append(results, tr)
+	}
+
+	// Drop SKIP tasks everywhere
+	results = filterOutSkip(results)
+
+	report := JSONReport{PreCutoverVersion: appVersion, Results: results}
+
+	if err := writeJSON(*outFile, report); err != nil {
+		logger.Error("write json failed", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)"), "error": err.Error()})
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	}
+	logger.Info("wrote json", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)")})
+
+	if *csvOut != "" {
+		if err := writeSummaryCSV(*csvOut, results); err != nil {
+			logger.Error("write summary csv failed", map[string]any{"path": *csvOut, "error": err.Error()})
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+		logger.Info("wrote summary csv", map[string]any{"path": *csvOut})
+	}
+
+	wroteIndex := false
+	if wrote, err := maybeWriteIndexDetailsCSV("index_details.csv", results); err != nil {
+		logger.Error("write index details csv failed", map[string]any{"error": err.Error()})
+		fmt.Fprintln(os.Stderr, err.Error())
+		os.Exit(1)
+	} else if wrote {
+		wroteIndex = true
+		logger.Info("wrote index details csv", map[string]any{"path": "index_details.csv"})
+	}
+
+	printTerminalSummary(results, *outFile, *csvOut, wroteIndex)
+	logger.Info("printed terminal verdict", nil)
+	logger.Info("done", nil)
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
