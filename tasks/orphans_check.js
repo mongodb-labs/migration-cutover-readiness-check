@@ -77,10 +77,55 @@ function checkOrphansOnDestination() {
             });
         });
 
-        const distributionDocs = adminDb.aggregate([
-            { $shardedDataDistribution: {} },
-            { $match: { ns: { $in: namespaces } } }
-        ]).toArray();
+        let distributionDocs = [];
+        try {
+            const distRes = adminDb.runCommand({
+                aggregate: 1,
+                pipeline: [
+                    { $shardedDataDistribution: {} },
+                    { $match: { ns: { $in: namespaces } } }
+                ],
+                cursor: {}
+            });
+
+            if (!distRes || distRes.ok !== 1) {
+                const distErrMsg = distRes && (distRes.errmsg || distRes.codeName || String(distRes.code) || String(distRes));
+                const unsupportedDistStage = /shardedDataDistribution|unrecognized pipeline stage|not supported|CommandNotFound|no such command|FailedToParse/i
+                    .test(String(distErrMsg));
+
+                if (unsupportedDistStage) {
+                    print(JSON.stringify({
+                        task: taskName,
+                        status: "SKIP",
+                        message: "$shardedDataDistribution is not supported in this environment; orphan-document check skipped.",
+                        data: { reason: "unsupported_sharded_data_distribution" }
+                    }));
+                    return;
+                }
+
+                throw new Error(distErrMsg || "Failed to run aggregate command for $shardedDataDistribution.");
+            }
+
+            distributionDocs = distRes.cursor && Array.isArray(distRes.cursor.firstBatch)
+                ? distRes.cursor.firstBatch
+                : [];
+        } catch (distErr) {
+            const distErrText = distErr && distErr.message ? distErr.message : String(distErr);
+            const unsupportedDistStage = /shardedDataDistribution|unrecognized pipeline stage|not supported|CommandNotFound|no such command|FailedToParse/i
+                .test(distErrText);
+
+            if (unsupportedDistStage) {
+                print(JSON.stringify({
+                    task: taskName,
+                    status: "SKIP",
+                    message: "$shardedDataDistribution is not supported in this environment; orphan-document check skipped.",
+                    data: { reason: "unsupported_sharded_data_distribution" }
+                }));
+                return;
+            }
+
+            throw distErr;
+        }
 
         const distributionByNs = {};
         distributionDocs.forEach(doc => {
