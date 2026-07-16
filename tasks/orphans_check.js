@@ -1,3 +1,7 @@
+// tasks/orphans_check.js
+// Runner injects: DEST_URI (required), WARN_THRESHOLD (optional). SOURCE_URI is unused.
+// Prints exactly one JSON object on stdout.
+
 (function () {
     "use strict";
 
