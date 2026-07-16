@@ -107,8 +107,27 @@ function checkOrphansOnDestination() {
             }
 
             distributionDocs = distRes.cursor && Array.isArray(distRes.cursor.firstBatch)
-                ? distRes.cursor.firstBatch
+                ? distRes.cursor.firstBatch.slice()
                 : [];
+
+            let cursorId = distRes.cursor ? distRes.cursor.id : 0;
+            while (cursorId && String(cursorId) !== "0") {
+                const moreRes = adminDb.runCommand({
+                    getMore: cursorId,
+                    collection: "$cmd.aggregate"
+                });
+
+                if (!moreRes || moreRes.ok !== 1) {
+                    const moreErrMsg = moreRes && (moreRes.errmsg || moreRes.codeName || String(moreRes.code) || String(moreRes));
+                    throw new Error(moreErrMsg || "Failed to drain aggregate cursor for $shardedDataDistribution.");
+                }
+
+                const nextBatch = moreRes.cursor && Array.isArray(moreRes.cursor.nextBatch)
+                    ? moreRes.cursor.nextBatch
+                    : [];
+                distributionDocs = distributionDocs.concat(nextBatch);
+                cursorId = moreRes.cursor ? moreRes.cursor.id : 0;
+            }
         } catch (distErr) {
             const distErrText = distErr && distErr.message ? distErr.message : String(distErr);
             const unsupportedDistStage = /shardedDataDistribution|unrecognized pipeline stage|not supported|CommandNotFound|no such command|FailedToParse/i
