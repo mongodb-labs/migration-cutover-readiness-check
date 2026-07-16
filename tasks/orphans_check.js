@@ -1,15 +1,14 @@
 function checkOrphansOnDestination() {
     const taskName = "check_orphans_on_destination";
 
-    function failWithMongoError(uri) {
-        print = function () {};
-        connect(uri);
-        quit(1);
-    }
-
     if (typeof DEST_URI === "undefined" || !DEST_URI) {
-        print = function () {};
-        quit(1);
+        print(JSON.stringify({
+            task: taskName,
+            status: "ERROR",
+            message: "DEST_URI is required but was not provided.",
+            data: {}
+        }));
+        return;
     }
 
     let warnThreshold = 0.05;
@@ -25,9 +24,31 @@ function checkOrphansOnDestination() {
         db.runCommand({ ping: 1 });
 
         const adminDb = db.getSiblingDB("admin");
+
+        let hello = null;
+        try {
+            hello = adminDb.runCommand({ hello: 1 });
+        } catch (_) {}
+        if (!hello || hello.ok !== 1) {
+            try {
+                hello = adminDb.runCommand({ isMaster: 1 });
+            } catch (_) {}
+        }
+
+        const isMongos = !!(hello && (hello.msg === "isdbgrid" || hello.isdbgrid === true));
+        if (!isMongos) {
+            print(JSON.stringify({
+                task: taskName,
+                status: "SKIP",
+                message: "Destination is not a mongos; orphan-document check skipped.",
+                data: { topology: "not_mongos" }
+            }));
+            return;
+        }
+
         const configDb = db.getSiblingDB("config");
 
-        const collections = configDb.collections.find({ dropped: { $ne: true } }).toArray()
+        const collections = configDb.collections.find({ dropped: { $ne: true }, key: { $exists: true } }).toArray()
             .filter(c => c._id && c._id !== "config.system.sessions");
 
         if (collections.length === 0) {
@@ -133,7 +154,12 @@ function checkOrphansOnDestination() {
             data: report
         }));
     } catch (connErr) {
-        failWithMongoError(DEST_URI);
+        print(JSON.stringify({
+            task: taskName,
+            status: "ERROR",
+            message: "Failed to connect or execute against DEST_URI: " + connErr.message,
+            data: {}
+        }));
     }
 }
 
