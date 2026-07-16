@@ -1,3 +1,6 @@
+(function () {
+    "use strict";
+
 function checkOrphansOnDestination() {
     const taskName = "check_orphans_on_destination";
 
@@ -20,10 +23,9 @@ function checkOrphansOnDestination() {
     }
 
     try {
-        db = connect(DEST_URI);
-        db.runCommand({ ping: 1 });
-
-        const adminDb = db.getSiblingDB("admin");
+        const conn = new Mongo(DEST_URI);
+        const adminDb = conn.getDB("admin");
+        adminDb.runCommand({ ping: 1 });
 
         let hello = null;
         try {
@@ -46,7 +48,7 @@ function checkOrphansOnDestination() {
             return;
         }
 
-        const configDb = db.getSiblingDB("config");
+        const configDb = conn.getDB("config");
 
         const collections = configDb.collections.find({ dropped: { $ne: true }, key: { $exists: true } }).toArray()
             .filter(c => c._id && c._id !== "config.system.sessions");
@@ -144,8 +146,8 @@ function checkOrphansOnDestination() {
 
         const finalStatus = warnFlag ? "WARN" : "OK";
         const finalMessage = warnFlag
-            ? `⚠️  WARNING: One or more collections have orphan documents on one or more shards above the configured reporting threshold of ${(warnThreshold * 100).toFixed(0)}%. Per-shard orphan percentages may remain at 100% until cleanup completes.`
-            : `✅ All shards are within the ${(warnThreshold * 100).toFixed(0)}% orphan threshold.`;
+            ? `WARNING: One or more collections have orphan documents on one or more shards above the configured reporting threshold of ${(warnThreshold * 100).toFixed(0)}%. Per-shard orphan percentages may remain at 100% until cleanup completes.`
+            : `All shards are within the ${(warnThreshold * 100).toFixed(0)}% orphan threshold.`;
 
         print(JSON.stringify({
             task: taskName,
@@ -157,10 +159,11 @@ function checkOrphansOnDestination() {
         print(JSON.stringify({
             task: taskName,
             status: "ERROR",
-            message: "Failed to connect or execute against DEST_URI: " + connErr.message,
+            message: "Failed to connect or execute against DEST_URI: " + (connErr && connErr.message ? connErr.message : String(connErr)),
             data: {}
         }));
     }
 }
 
 checkOrphansOnDestination();
+})();
