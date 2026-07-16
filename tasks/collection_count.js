@@ -81,6 +81,15 @@
     return !rec.existsOnSource || !rec.existsOnDestination || rec.typeMismatch || rec.cappedMismatch;
   }
 
+  if (typeof SOURCE_URI === "undefined" || !SOURCE_URI) {
+    print(JSON.stringify({ task: "collection_count_compare", status: "ERROR", message: "SOURCE_URI is required." }));
+    return;
+  }
+  if (typeof DEST_URI === "undefined" || !DEST_URI) {
+    print(JSON.stringify({ task: "collection_count_compare", status: "ERROR", message: "DEST_URI is required." }));
+    return;
+  }
+
   const sourceConn = safeConnect(SOURCE_URI);
   const destConn   = safeConnect(DEST_URI);
 
