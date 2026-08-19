@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +18,12 @@ import (
 	"time"
 )
 
-const appVersion = "0.1.0"
+const appVersion = "0.2.0"
+
+const (
+	sourceURIEnv = "PRECUTOVER_SOURCE_URI"
+	destURIEnv   = "PRECUTOVER_DEST_URI"
+)
 
 type TaskResult struct {
 	Task       string      `json:"task"`
@@ -102,6 +108,70 @@ func sanitizeArgValueIfURI(s string) string {
 		return sanitizeURI(s)
 	}
 	return s
+}
+
+func readURIFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("permissions must be owner-only (0600 or stricter); got %04o", info.Mode().Perm())
+	}
+	bs, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	uri := strings.TrimSpace(string(bs))
+	if uri == "" {
+		return "", fmt.Errorf("file is empty")
+	}
+	return uri, nil
+}
+
+func resolveURI(filePath, envName string) (string, string, error) {
+	envValue, envSet := os.LookupEnv(envName)
+	if filePath != "" && envSet {
+		return "", "", fmt.Errorf("use either the URI file or %s, not both", envName)
+	}
+	if filePath != "" {
+		uri, err := readURIFile(filePath)
+		if err != nil {
+			return "", "", fmt.Errorf("read %s: %w", filePath, err)
+		}
+		return uri, "file", nil
+	}
+	if envSet {
+		if strings.TrimSpace(envValue) == "" {
+			return "", "", fmt.Errorf("%s is set but empty", envName)
+		}
+		return envValue, "environment", nil
+	}
+	return "", "unset", nil
+}
+
+func environmentWithout(env []string, names ...string) []string {
+	blocked := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		blocked[name] = struct{}{}
+	}
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		if _, found := blocked[name]; found {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // Matches mongodb:// or mongodb+srv:// URIs embedded anywhere in free-form text
@@ -251,8 +321,20 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 	// quoting.
 	srcLit, _ := json.Marshal(sourceURI)
 	dstLit, _ := json.Marshal(destURI)
-	eval := fmt.Sprintf(`const SOURCE_URI=%s; const DEST_URI=%s; const WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
-
+	// Use var because task scripts may declare the injected globals themselves.
+	// In particular, chunk_distribution.js has a top-level var WARN_THRESHOLD.
+	bootstrap := fmt.Sprintf(`var SOURCE_URI=%s; var DEST_URI=%s; var WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
+	scriptBody, err := os.ReadFile(scriptPath)
+	if err != nil {
+		tr := TaskResult{
+			Task:       filepath.Base(scriptPath),
+			Status:     "ERROR",
+			Message:    "Failed to read task script: " + err.Error(),
+			ScriptFile: filepath.Base(scriptPath),
+		}
+		l.Error("read script failed", map[string]any{"file": scriptPath, "error": err.Error()})
+		return tr
+	}
 	// execTimeout == 0 means "no timeout" — use a plain cancellable context so
 	// the process is only torn down when this function returns.
 	var ctx context.Context
@@ -263,11 +345,13 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 		ctx, cancel = context.WithCancel(context.Background())
 	}
 	defer cancel()
-	cmd := exec.CommandContext(ctx, mongoshPath, "--nodb", "--quiet", "--eval", eval, scriptPath)
+	cmd := exec.CommandContext(ctx, mongoshPath, "--nodb", "--quiet", "--norc")
+	cmd.Env = environmentWithout(os.Environ(), sourceURIEnv, destURIEnv)
+	cmd.Stdin = io.MultiReader(strings.NewReader(bootstrap+"\n"), bytes.NewReader(scriptBody))
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
 
-	_ = cmd.Run()
+	runErr := cmd.Run()
 	timedOut := ctx.Err() == context.DeadlineExceeded
 
 	rawOut := strings.TrimSpace(outBuf.String())
@@ -289,7 +373,19 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 		return tr
 	}
 
-	if rawOut != "" {
+	if runErr != nil {
+		msg := "mongosh process failed: " + runErr.Error()
+		if stderrTail != "" {
+			msg += "; stderr: " + stderrTail
+		}
+		tr = TaskResult{
+			Task:       filepath.Base(scriptPath),
+			Status:     "ERROR",
+			Message:    msg,
+			ScriptFile: filepath.Base(scriptPath),
+			Raw:        rawOut,
+		}
+	} else if rawOut != "" {
 		payload := extractFirstJSONObject(rawOut)
 		if payload == "" {
 			lines := strings.Split(rawOut, "\n")
@@ -327,6 +423,9 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 		}
 	} else {
 		msg := "mongosh produced no output"
+		if runErr != nil {
+			msg += "; process failed: " + runErr.Error()
+		}
 		if stderrTail != "" {
 			msg += "; stderr: " + stderrTail
 		}
@@ -568,14 +667,29 @@ func printTerminalSummary(results []TaskResult, jsonPath, csvPath string, hasInd
 // ------------------------------ main ----------------
 
 func main() {
-	sourceURI := flag.String("source-uri", "", "MongoDB connection string for source (optional for some tasks)")
-	destURI := flag.String("dest-uri", "", "MongoDB connection string for destination")
+	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use PRECUTOVER_SOURCE_URI)")
+	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use PRECUTOVER_DEST_URI)")
 	scriptsDir := flag.String("scripts-dir", "./tasks", "Directory with task .js files")
 	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
 	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
 	execTimeout := flag.Duration("exec-timeout", 5*time.Minute, "Per-script execution timeout (e.g. 30s, 2m, 10m). 0 disables the timeout. When unset, per-script defaults apply for known catalog-heavy checks.")
 	flag.Parse()
+
+	sourceURI, sourceURIMethod, err := resolveURI(*sourceURIFile, sourceURIEnv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR resolving source URI: %v\n", err)
+		os.Exit(2)
+	}
+	destURI, destURIMethod, err := resolveURI(*destURIFile, destURIEnv)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR resolving destination URI: %v\n", err)
+		os.Exit(2)
+	}
+	if destURI == "" {
+		fmt.Fprintf(os.Stderr, "ERROR destination URI is required; use --dest-uri-file or %s\n", destURIEnv)
+		os.Exit(2)
+	}
 
 	// Detect whether the user passed --exec-timeout explicitly. If yes, the flag
 	// value overrides per-script defaults; if not, known long-running scripts
@@ -608,7 +722,7 @@ func main() {
 		"version": appVersion, "scriptsDir": *scriptsDir, "warnThreshold": *warnThreshold,
 		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "logFile": logger.Path,
 	})
-	logger.Debug("uris", map[string]any{"source": sanitizeURI(*sourceURI), "destination": sanitizeURI(*destURI)})
+	logger.Debug("uri inputs", map[string]any{"source": sourceURIMethod, "destination": destURIMethod})
 
 	mongoshPath, err := exec.LookPath("mongosh")
 	if err != nil {
@@ -633,7 +747,7 @@ func main() {
 				t = override
 			}
 		}
-		tr := runScript(logger, mongoshPath, f, *sourceURI, *destURI, *warnThreshold, t)
+		tr := runScript(logger, mongoshPath, f, sourceURI, destURI, *warnThreshold, t)
 		tr.ScriptFile = filepath.Join(*scriptsDir, filepath.Base(f))
 		results = append(results, tr)
 	}
