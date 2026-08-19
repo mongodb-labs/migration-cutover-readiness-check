@@ -321,7 +321,9 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 	// quoting.
 	srcLit, _ := json.Marshal(sourceURI)
 	dstLit, _ := json.Marshal(destURI)
-	bootstrap := fmt.Sprintf(`const SOURCE_URI=%s; const DEST_URI=%s; const WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
+	// Use var because task scripts may declare the injected globals themselves.
+	// In particular, chunk_distribution.js has a top-level var WARN_THRESHOLD.
+	bootstrap := fmt.Sprintf(`var SOURCE_URI=%s; var DEST_URI=%s; var WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
 	scriptBody, err := os.ReadFile(scriptPath)
 	if err != nil {
 		tr := TaskResult{
@@ -371,7 +373,19 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 		return tr
 	}
 
-	if rawOut != "" {
+	if runErr != nil {
+		msg := "mongosh process failed: " + runErr.Error()
+		if stderrTail != "" {
+			msg += "; stderr: " + stderrTail
+		}
+		tr = TaskResult{
+			Task:       filepath.Base(scriptPath),
+			Status:     "ERROR",
+			Message:    msg,
+			ScriptFile: filepath.Base(scriptPath),
+			Raw:        rawOut,
+		}
+	} else if rawOut != "" {
 		payload := extractFirstJSONObject(rawOut)
 		if payload == "" {
 			lines := strings.Split(rawOut, "\n")
