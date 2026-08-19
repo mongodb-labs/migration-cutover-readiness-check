@@ -71,6 +71,8 @@ For sharded clusters, use a `mongos` connection string. A shard's replica-set UR
 ## Quick Start
 
 ```bash
+chmod 600 ./source-uri ./destination-uri
+
 ./precutover \
   --source-uri-file ./source-uri \
   --dest-uri-file   ./destination-uri
@@ -118,8 +120,8 @@ For a full run that also writes a JSON report and a customer-friendly summary CS
 
 | Flag | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `--source-uri-file` | Some tasks | empty | Read the source URI from an owner-only file. Required by source-vs-destination checks. |
-| `--dest-uri-file` | Yes | empty | Read the destination URI from an owner-only file. |
+| `--source-uri-file` | If a source URI is needed and `PRECUTOVER_SOURCE_URI` is unset | empty | Read the source URI from an owner-only file. Required by source-vs-destination checks. |
+| `--dest-uri-file` | If `PRECUTOVER_DEST_URI` is unset | empty | Read the destination URI from an owner-only file. |
 | `--scripts-dir` | No | `./tasks` | Directory containing task `.js` files. |
 | `--warn-threshold` | No | `0.25` | Tolerance for ratio/imbalance checks. Must be in `(0,1)`. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
