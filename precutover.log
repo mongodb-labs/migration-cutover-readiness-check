@@ -1,0 +1,13 @@
+2026-08-19T13:35:14.167Z INFO  starting precutover csvOut=/private/tmp/precutover-live-summary-env-final.csv jsonOut=/private/tmp/precutover-live-report-env-final.json logFile=precutover.log scriptsDir=./tasks version=0.2.0 warnThreshold=0.25
+2026-08-19T13:35:14.167Z DEBUG uri inputs destination=environment source=environment
+2026-08-19T13:35:14.167Z DEBUG discovered scripts count=6
+2026-08-19T13:35:15.246Z INFO  run script file=tasks/check_free_disk_space.js
+2026-08-19T13:35:15.246Z INFO  task result message="Free disk space above threshold (25%) on all 1 node(s)." status=OK task=check_free_disk_space
+2026-08-19T13:35:17.426Z INFO  run script file=tasks/index_count.js
+2026-08-19T13:35:17.426Z INFO  task result message="Index counts and definitions align (no missing indexes on destination)." status=OK task=index_count_compare
+2026-08-19T13:35:18.787Z INFO  run script file=tasks/storage_size.js
+2026-08-19T13:35:18.787Z INFO  task result message="Both source and destination report ~0B of application data." status=OK task=storage_size_compare
+2026-08-19T13:35:18.787Z INFO  wrote json path=/private/tmp/precutover-live-report-env-final.json
+2026-08-19T13:35:18.788Z INFO  wrote summary csv path=/private/tmp/precutover-live-summary-env-final.csv
+2026-08-19T13:35:18.788Z INFO  printed terminal verdict
+2026-08-19T13:35:18.788Z INFO  done
