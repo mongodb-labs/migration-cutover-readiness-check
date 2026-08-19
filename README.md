@@ -71,10 +71,17 @@ For sharded clusters, use a `mongos` connection string. A shard's replica-set UR
 ## Quick Start
 
 ```bash
+chmod 600 ./source-uri ./destination-uri
+
 ./precutover \
-  --source-uri 'mongodb://user:pass@src-mongos:27017/admin' \
-  --dest-uri   'mongodb://user:pass@dst-mongos:27017/admin'
+  --source-uri-file ./source-uri \
+  --dest-uri-file   ./destination-uri
 ```
+
+Each URI file must contain only its MongoDB connection string and must have
+owner-only permissions (`0600` or stricter). Raw connection strings are deliberately
+not accepted as command-line arguments because process arguments can be visible to
+other users through `ps` or `/proc/<pid>/cmdline`.
 
 The tool prints progress to `precutover.log` and a final verdict to your terminal:
 
@@ -99,8 +106,8 @@ For a full run that also writes a JSON report and a customer-friendly summary CS
 
 ```bash
 ./precutover \
-  --source-uri 'mongodb://user:pass@src-mongos/admin' \
-  --dest-uri   'mongodb://user:pass@dst-mongos/admin' \
+  --source-uri-file ./source-uri \
+  --dest-uri-file   ./destination-uri \
   --out        ./precutover_report.json \
   --csv-out    ./summary.csv
 ```
@@ -113,13 +120,33 @@ For a full run that also writes a JSON report and a customer-friendly summary CS
 
 | Flag | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `--source-uri` | Some tasks | empty | MongoDB connection string for the source cluster. Required by source-vs-destination checks. |
-| `--dest-uri` | Yes | empty | MongoDB connection string for the destination cluster. |
+| `--source-uri-file` | If a source URI is needed and `PRECUTOVER_SOURCE_URI` is unset | empty | Read the source URI from an owner-only file. Required by source-vs-destination checks. |
+| `--dest-uri-file` | If `PRECUTOVER_DEST_URI` is unset | empty | Read the destination URI from an owner-only file. |
 | `--scripts-dir` | No | `./tasks` | Directory containing task `.js` files. |
 | `--warn-threshold` | No | `0.25` | Tolerance for ratio/imbalance checks. Must be in `(0,1)`. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
 | `--out` | No | stdout | File path for the aggregate JSON report. |
 | `--csv-out` | No | empty | File path for the summary CSV. |
+
+### Supplying Connection Strings Securely
+
+Protected URI files are recommended for production and automation:
+
+```bash
+chmod 600 ./source-uri ./destination-uri
+./precutover --source-uri-file ./source-uri --dest-uri-file ./destination-uri
+```
+
+As an alternative, set `PRECUTOVER_SOURCE_URI` and `PRECUTOVER_DEST_URI` in the
+process environment and omit the URI-file flags. Do not place the values inline on
+the same shell command as `precutover`, because doing so may save them in shell
+history. A URI file and its corresponding environment variable are mutually
+exclusive; the runner rejects ambiguous input.
+
+The runner does not forward these environment variables to `mongosh`. It writes the
+JSON-encoded bootstrap and task source to `mongosh` over an anonymous stdin pipe.
+MongoDB credentials therefore do not appear in process arguments, child-process
+environment variables, or temporary files.
 
 ### Execution Timeouts
 
@@ -197,7 +224,7 @@ Written to `--out` (or stdout). One object with a `results[]` array, one entry p
 
 ```json
 {
-  "preCutoverVersion": "0.1.0",
+  "preCutoverVersion": "0.2.0",
   "results": [
     {
       "task": "storage_size_compare",
@@ -304,15 +331,18 @@ GOOS=linux   GOARCH=arm64 go build -o precutover-linux-arm64
 
 ### How Tasks Are Executed
 
-For each task file, the runner executes:
+For each task file, the runner starts:
 
 ```bash
-mongosh --nodb --quiet \
-  --eval 'const SOURCE_URI="..."; const DEST_URI="..."; const WARN_THRESHOLD=0.25;' \
-  tasks/<file>.js
+mongosh --nodb --quiet --norc
 ```
 
-`SOURCE_URI`, `DEST_URI`, and `WARN_THRESHOLD` are injected as JS literals (JSON-encoded for safety). Each task should print exactly one JSON object on stdout. The runner extracts the first parseable JSON object from stdout and is tolerant of warm-up noise above it.
+The runner reads the task file itself and writes a JSON-encoded bootstrap defining
+`SOURCE_URI`, `DEST_URI`, and `WARN_THRESHOLD`, followed by the task source, to
+`mongosh` over stdin. No URI-bearing path or environment variable is passed to the
+child.
+Each task should print exactly one JSON object on stdout. The runner extracts the
+first parseable JSON object from stdout and is tolerant of warm-up noise above it.
 
 ### Writing a New Task
 
