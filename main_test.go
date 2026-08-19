@@ -1,0 +1,118 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestReadURIFileRequiresOwnerOnlyPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mongodb-uri")
+	if err := os.WriteFile(path, []byte("mongodb://user:pass@example/admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readURIFile(path)
+	if err != nil {
+		t.Fatalf("read secure URI file: %v", err)
+	}
+	if got != "mongodb://user:pass@example/admin" {
+		t.Fatalf("unexpected URI: %q", got)
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readURIFile(path); err == nil || !strings.Contains(err.Error(), "owner-only") {
+		t.Fatalf("expected insecure-permissions error, got %v", err)
+	}
+}
+
+func TestResolveURIRejectsMultipleSources(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mongodb-uri")
+	if err := os.WriteFile(path, []byte("mongodb://file-value/admin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(sourceURIEnv, "mongodb://environment-value/admin")
+
+	if _, _, err := resolveURI(path, sourceURIEnv); err == nil {
+		t.Fatal("expected conflicting URI sources to be rejected")
+	}
+}
+
+func TestRunScriptKeepsCredentialsOutOfChildMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a POSIX shell")
+	}
+
+	tempDir := t.TempDir()
+	argsPath := filepath.Join(tempDir, "args")
+	taskCapturePath := filepath.Join(tempDir, "task-input")
+	helperPath := filepath.Join(tempDir, "fake-mongosh")
+	taskPath := filepath.Join(tempDir, "task.js")
+	logPath := filepath.Join(tempDir, "test.log")
+
+	helper := `#!/bin/sh
+printf '%s\n' "$@" > "$CAPTURE_ARGS"
+if [ "${PRECUTOVER_SOURCE_URI+x}" = x ] || [ "${PRECUTOVER_DEST_URI+x}" = x ]; then
+  printf '%s\n' '{"task":"fake_task","status":"ERROR","message":"URI environment leaked to child"}'
+  exit 0
+fi
+/bin/cat > "$CAPTURE_TASK"
+printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
+`
+	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taskPath, []byte(`print(JSON.stringify({task: "unused"}));`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := &TextLogger{f: logFile, Path: logPath}
+	defer logger.Close()
+
+	const sourceURI = "mongodb://source-user:source-secret@source.example/admin"
+	const destURI = "mongodb://dest-user:dest-secret@dest.example/admin"
+	t.Setenv(sourceURIEnv, sourceURI)
+	t.Setenv(destURIEnv, destURI)
+	t.Setenv("CAPTURE_ARGS", argsPath)
+	t.Setenv("CAPTURE_TASK", taskCapturePath)
+
+	result := runScript(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second)
+	if result.Status != "OK" {
+		t.Fatalf("runScript returned %s: %s", result.Status, result.Message)
+	}
+
+	args, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(args), sourceURI) || strings.Contains(string(args), destURI) {
+		t.Fatal("URI leaked into child arguments")
+	}
+	argLines := strings.Fields(string(args))
+	if len(argLines) != 3 || argLines[0] != "--nodb" || argLines[1] != "--quiet" || argLines[2] != "--norc" {
+		t.Fatalf("unexpected child arguments:\n%s", args)
+	}
+
+	taskInput, err := os.ReadFile(taskCapturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskText := string(taskInput)
+	if !strings.Contains(taskText, `const SOURCE_URI="mongodb://source-user:source-secret@source.example/admin";`) {
+		t.Fatal("source URI was not delivered through stdin")
+	}
+	if !strings.Contains(taskText, `const DEST_URI="mongodb://dest-user:dest-secret@dest.example/admin";`) {
+		t.Fatal("destination URI was not delivered through stdin")
+	}
+	if !strings.Contains(taskText, `print(JSON.stringify({task: "unused"}));`) {
+		t.Fatal("task body was not delivered through stdin")
+	}
+}
