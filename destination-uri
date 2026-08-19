@@ -1,1 +1,0 @@
-mongodb://RootAdmin:ChangeMe_SuperSecure1@localhost:4000/admin?replicaSet=my_destination&authSource=admin

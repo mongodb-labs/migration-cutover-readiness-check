@@ -111,7 +111,12 @@ func sanitizeArgValueIfURI(s string) string {
 }
 
 func readURIFile(path string) (string, error) {
-	info, err := os.Stat(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
@@ -121,7 +126,7 @@ func readURIFile(path string) (string, error) {
 	if info.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("permissions must be owner-only (0600 or stricter); got %04o", info.Mode().Perm())
 	}
-	bs, err := os.ReadFile(path)
+	bs, err := io.ReadAll(f)
 	if err != nil {
 		return "", err
 	}
