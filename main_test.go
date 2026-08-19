@@ -61,6 +61,10 @@ if [ "${PRECUTOVER_SOURCE_URI+x}" = x ] || [ "${PRECUTOVER_DEST_URI+x}" = x ]; t
   printf '%s\n' '{"task":"fake_task","status":"ERROR","message":"URI environment leaked to child"}'
   exit 0
 fi
+if [ "${FAKE_MONGOSH_FAIL+x}" = x ]; then
+  printf '%s\n' '{"task":"fake_task","status":"OK","message":"misleading output"}'
+  exit 7
+fi
 /bin/cat > "$CAPTURE_TASK"
 printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 `
@@ -106,13 +110,19 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 		t.Fatal(err)
 	}
 	taskText := string(taskInput)
-	if !strings.Contains(taskText, `const SOURCE_URI="mongodb://source-user:source-secret@source.example/admin";`) {
+	if !strings.Contains(taskText, `var SOURCE_URI="mongodb://source-user:source-secret@source.example/admin";`) {
 		t.Fatal("source URI was not delivered through stdin")
 	}
-	if !strings.Contains(taskText, `const DEST_URI="mongodb://dest-user:dest-secret@dest.example/admin";`) {
+	if !strings.Contains(taskText, `var DEST_URI="mongodb://dest-user:dest-secret@dest.example/admin";`) {
 		t.Fatal("destination URI was not delivered through stdin")
 	}
 	if !strings.Contains(taskText, `print(JSON.stringify({task: "unused"}));`) {
 		t.Fatal("task body was not delivered through stdin")
+	}
+
+	t.Setenv("FAKE_MONGOSH_FAIL", "1")
+	failed := runScript(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second)
+	if failed.Status != "ERROR" || !strings.Contains(failed.Message, "mongosh process failed") {
+		t.Fatalf("non-zero mongosh exit was not reported as ERROR: %s: %s", failed.Status, failed.Message)
 	}
 }
