@@ -43,6 +43,21 @@ func TestResolveURIRejectsMultipleSources(t *testing.T) {
 	}
 }
 
+func TestSanitizeURIRedactsSensitiveQueryParameters(t *testing.T) {
+	input := "mongodb://user:primary-pass@example/admin?tlsCertificateKeyFilePassword=tls-pass&proxyPassword=proxy-pass&authMechanismProperties=SERVICE_NAME%3Amongodb%2CAWS_SESSION_TOKEN%3Daws-pass&applicationName=precutover"
+	got := sanitizeURI(input)
+	for _, secret := range []string{"primary-pass", "tls-pass", "proxy-pass", "aws-pass"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret %q survived sanitization: %s", secret, got)
+		}
+	}
+	for _, marker := range []string{"***:***@", "tlsCertificateKeyFilePassword=%2A%2A%2A", "proxyPassword=%2A%2A%2A", "AWS_SESSION_TOKEN%3D%2A%2A%2A", "applicationName=precutover"} {
+		if !strings.Contains(got, marker) {
+			t.Fatalf("expected marker %q in sanitized URI: %s", marker, got)
+		}
+	}
+}
+
 func TestRunScriptKeepsCredentialsOutOfChildMetadata(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test helper uses a POSIX shell")
