@@ -162,18 +162,29 @@ func redactSensitiveQuery(parsed *url.URL) error {
 
 func sanitizeURIFallback(u string) string {
 	q := strings.IndexByte(u, '?')
+	sanitized := u
 	if q >= 0 {
-		return u[:q] + "?REDACTED_QUERY"
+		sanitized = u[:q]
 	}
-	i := strings.Index(u, "://")
+	i := strings.Index(sanitized, "://")
 	if i == -1 {
-		return u
+		if q >= 0 {
+			return sanitized + "?REDACTED_QUERY"
+		}
+		return sanitized
 	}
-	j := strings.Index(u[i+3:], "@")
+	j := strings.Index(sanitized[i+3:], "@")
 	if j == -1 {
-		return u
+		if q >= 0 {
+			return sanitized + "?REDACTED_QUERY"
+		}
+		return sanitized
 	}
-	return u[:i+3] + "***:***@" + u[i+3+j+1:]
+	sanitized = sanitized[:i+3] + "***:***@" + sanitized[i+3+j+1:]
+	if q >= 0 {
+		return sanitized + "?REDACTED_QUERY"
+	}
+	return sanitized
 }
 func sanitizeArgValueIfURI(s string) string {
 	if strings.HasPrefix(s, "mongodb://") || strings.HasPrefix(s, "mongodb+srv://") {
