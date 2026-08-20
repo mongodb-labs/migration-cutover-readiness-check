@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -56,9 +57,11 @@ func openPrivateFile(path string, flags int) (*os.File, error) {
 	}
 	// Creation modes do not change an existing file's permissions, so enforce
 	// owner-only access even when a report or log is being reused.
-	if err := f.Chmod(privateFileMode); err != nil {
-		_ = f.Close()
-		return nil, err
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(privateFileMode); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 	}
 	return f, nil
 }
@@ -330,8 +333,14 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	defer f.Close()
-	_, err = f.Write(bs)
-	return err
+	n, err := io.Copy(f, bytes.NewReader(bs))
+	if err != nil {
+		return err
+	}
+	if n != int64(len(bs)) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 func dig(m any, keys ...string) any {
 	cur := m
