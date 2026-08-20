@@ -58,6 +58,17 @@ func TestSanitizeURIRedactsSensitiveQueryParameters(t *testing.T) {
 	}
 }
 
+func TestSanitizeURIFallbackRedactsUserInfoWhenQueryMalformed(t *testing.T) {
+	input := "******example/admin?proxyPassword=%zz"
+	got := sanitizeURI(input)
+	if strings.Contains(got, "primary-pass") {
+		t.Fatalf("primary password survived fallback sanitization: %s", got)
+	}
+	if got != "******example/admin?REDACTED_QUERY" {
+		t.Fatalf("unexpected fallback sanitization result: %s", got)
+	}
+}
+
 func TestRunScriptKeepsCredentialsOutOfChildMetadata(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test helper uses a POSIX shell")
