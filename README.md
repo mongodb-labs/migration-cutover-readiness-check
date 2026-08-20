@@ -271,7 +271,8 @@ users.profile,4,5,1,email_1_unique,0,2,legacy_email_1 | old_status_1,0
 
 The tool appends activity logs to `precutover.log` in the current directory.
 
-- MongoDB credentials in URIs (in flags and inside task error messages) are masked as `***:***@`.
+- MongoDB credentials in URIs (including credentials embedded in task error messages) are masked as `***:***@`.
+- Sensitive URI query parameters such as `tlsCertificateKeyFilePassword`, `proxyPassword`, `awsSessionToken`, and nested `AWS_SESSION_TOKEN` values in `authMechanismProperties` are replaced with `***` before output is persisted.
 - `SKIP` tasks are not logged as task results.
 - For `ERROR` results caused by no/bad output from `mongosh`, the tail of stderr (sanitized) is appended to the message to aid debugging.
 
