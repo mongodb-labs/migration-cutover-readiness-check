@@ -271,6 +271,10 @@ users.profile,4,5,1,email_1_unique,0,2,legacy_email_1 | old_status_1,0
 
 The tool appends activity logs to `precutover.log` in the current directory.
 
+The log, JSON report, summary CSV, and automatic index-details CSV are created with
+owner-only permissions (`0600`). Existing output files are also tightened to `0600`
+when reused.
+
 - MongoDB credentials in URIs (including credentials embedded in task error messages) are masked as `***:***@`.
 - Sensitive URI query parameters such as `tlsCertificateKeyFilePassword`, `proxyPassword`, `awsSessionToken`, and nested `AWS_SESSION_TOKEN` values in `authMechanismProperties` are replaced with `***` before output is persisted.
 - `SKIP` tasks are not logged as task results.
