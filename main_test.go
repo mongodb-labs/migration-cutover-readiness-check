@@ -43,6 +43,38 @@ func TestResolveURIRejectsMultipleSources(t *testing.T) {
 	}
 }
 
+func TestOutputFilesAreOwnerOnly(t *testing.T) {
+	testDir := t.TempDir()
+	paths := []string{
+		filepath.Join(testDir, "report.json"),
+		filepath.Join(testDir, "summary.csv"),
+		filepath.Join(testDir, "index_details.csv"),
+	}
+	for _, path := range paths {
+		if err := os.WriteFile(path, []byte("old output"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeJSON(paths[0], map[string]string{"status": "OK"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSummaryCSV(paths[1], []TaskResult{{Task: "test", Status: "OK", Message: "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeIndexDetailsFromQuickSummary(paths[2], []any{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != privateFileMode {
+			t.Errorf("%s permissions = %04o, want %04o", path, got, privateFileMode)
+		}
+	}
+}
+
 func TestSanitizeURIRedactsSensitiveQueryParameters(t *testing.T) {
 	input := "mongodb://user:primary-pass@example/admin?tlsCertificateKeyFilePassword=tls-pass&proxyPassword=proxy-pass&authMechanismProperties=SERVICE_NAME%3Amongodb%2CAWS_SESSION_TOKEN%3Daws-pass&applicationName=precutover"
 	got := sanitizeURI(input)
