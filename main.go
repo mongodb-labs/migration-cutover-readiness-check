@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,18 +91,100 @@ func (l *TextLogger) Error(msg string, f map[string]any) { l.log("ERROR", msg, f
 // ---------------- Helpers ----------------
 
 func sanitizeURI(u string) string {
-	i := strings.Index(u, "://")
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return sanitizeURIFallback(u)
+	}
+	if parsed.User != nil {
+		parsed.User = url.UserPassword("***", "***")
+	}
+	if err := redactSensitiveQuery(parsed); err != nil {
+		return sanitizeURIFallback(u)
+	}
+	// url.URL escapes asterisks in userinfo; retain the established readable
+	// marker while keeping the credentials fully redacted.
+	return strings.Replace(parsed.String(), "%2A%2A%2A:%2A%2A%2A@", "***:***@", 1)
+}
+
+func normalizeSensitiveName(s string) string {
+	s = strings.ToLower(s)
+	s = strings.ReplaceAll(s, "_", "")
+	s = strings.ReplaceAll(s, "-", "")
+	return s
+}
+
+func redactAuthMechanismProperties(value string) string {
+	parts := strings.Split(value, ",")
+	for i, part := range parts {
+		sep := strings.IndexAny(part, "=:")
+		if sep == -1 {
+			continue
+		}
+		name := strings.TrimSpace(part[:sep])
+		normalized := normalizeSensitiveName(name)
+		if normalized == "awssessiontoken" || normalized == "tlscertificatekeyfilepassword" || normalized == "proxypassword" {
+			parts[i] = part[:sep+1] + "***"
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func redactSensitiveQuery(parsed *url.URL) error {
+	if parsed.RawQuery == "" {
+		return nil
+	}
+	values, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for key, entries := range values {
+		normalized := normalizeSensitiveName(key)
+		switch normalized {
+		case "tlscertificatekeyfilepassword", "proxypassword", "awssessiontoken":
+			values[key] = []string{"***"}
+			changed = true
+		case "authmechanismproperties":
+			for i, entry := range entries {
+				redacted := redactAuthMechanismProperties(entry)
+				if redacted != entry {
+					values[key][i] = redacted
+					changed = true
+				}
+			}
+		}
+	}
+	if changed {
+		parsed.RawQuery = values.Encode()
+	}
+	return nil
+}
+
+func sanitizeURIFallback(u string) string {
+	q := strings.IndexByte(u, '?')
+	sanitized := u
+	if q >= 0 {
+		sanitized = u[:q]
+	}
+	i := strings.Index(sanitized, "://")
 	if i == -1 {
-		return u
+		if q >= 0 {
+			return sanitized + "?REDACTED_QUERY"
+		}
+		return sanitized
 	}
-	j := strings.Index(u[i+3:], "@")
+	j := strings.Index(sanitized[i+3:], "@")
 	if j == -1 {
-		return u
+		if q >= 0 {
+			return sanitized + "?REDACTED_QUERY"
+		}
+		return sanitized
 	}
-	prefix := u[:i+3]
-	rest := u[i+3:]
-	at := j
-	return prefix + "***:***@" + rest[at+1:]
+	sanitized = sanitized[:i+3] + "***:***@" + sanitized[i+3+j+1:]
+	if q >= 0 {
+		return sanitized + "?REDACTED_QUERY"
+	}
+	return sanitized
 }
 func sanitizeArgValueIfURI(s string) string {
 	if strings.HasPrefix(s, "mongodb://") || strings.HasPrefix(s, "mongodb+srv://") {
@@ -184,6 +267,22 @@ func scrubURIs(s string) string {
 		return s
 	}
 	return embeddedURIRe.ReplaceAllStringFunc(s, sanitizeURI)
+}
+
+func scrubValue(v any) any {
+	switch value := v.(type) {
+	case string:
+		return scrubURIs(value)
+	case []any:
+		for i := range value {
+			value[i] = scrubValue(value[i])
+		}
+	case map[string]any:
+		for key, entry := range value {
+			value[key] = scrubValue(entry)
+		}
+	}
+	return v
 }
 func readDirJS(dir string) ([]string, error) {
 	ents, err := os.ReadDir(dir)
@@ -437,6 +536,7 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 	// errors from mongosh) before persisting to logs/JSON/CSV.
 	tr.Message = scrubURIs(tr.Message)
 	tr.Raw = scrubURIs(tr.Raw)
+	tr.Data = scrubValue(tr.Data)
 
 	// If SKIP -> do not log anything about this task (per requirement)
 	if strings.ToUpper(tr.Status) == "SKIP" {
