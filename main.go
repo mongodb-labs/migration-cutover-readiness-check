@@ -51,6 +51,8 @@ type TextLogger struct {
 const privateFileMode = 0o600
 
 func openPrivateFile(path string, flags int) (*os.File, error) {
+	truncate := flags&os.O_TRUNC != 0
+	flags &^= os.O_TRUNC
 	f, err := os.OpenFile(path, flags, privateFileMode)
 	if err != nil {
 		return nil, err
@@ -59,6 +61,16 @@ func openPrivateFile(path string, flags int) (*os.File, error) {
 	// owner-only access even when a report or log is being reused.
 	if runtime.GOOS != "windows" {
 		if err := f.Chmod(privateFileMode); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	if truncate {
+		if err := f.Truncate(0); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
 			_ = f.Close()
 			return nil, err
 		}
