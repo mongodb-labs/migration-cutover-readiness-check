@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -47,9 +48,39 @@ type TextLogger struct {
 	Path string
 }
 
+const privateFileMode = 0o600
+
+func openPrivateFile(path string, flags int) (*os.File, error) {
+	truncate := flags&os.O_TRUNC != 0
+	flags &^= os.O_TRUNC
+	f, err := os.OpenFile(path, flags, privateFileMode)
+	if err != nil {
+		return nil, err
+	}
+	// Creation modes do not change an existing file's permissions, so enforce
+	// owner-only access even when a report or log is being reused.
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(privateFileMode); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	if truncate {
+		if err := f.Truncate(0); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	return f, nil
+}
+
 func newTextLogger() (*TextLogger, error) {
 	path := "precutover.log"
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +340,19 @@ func writeJSON(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, bs, 0o644)
+	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	n, err := io.Copy(f, bytes.NewReader(bs))
+	if err != nil {
+		return err
+	}
+	if n != int64(len(bs)) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 func dig(m any, keys ...string) any {
 	cur := m
@@ -558,7 +601,7 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 // ---------------- CSV writers -----------------------
 
 func writeSummaryCSV(path string, results []TaskResult) error {
-	f, err := os.Create(path)
+	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
@@ -598,7 +641,7 @@ func maybeWriteIndexDetailsCSV(path string, results []TaskResult) (bool, error) 
 }
 
 func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) error {
-	f, err := os.Create(path)
+	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
@@ -665,7 +708,7 @@ func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) error 
 }
 
 func writeIndexDetailsFromQuickSummary(path string, quick []any) error {
-	f, err := os.Create(path)
+	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
 		return err
 	}

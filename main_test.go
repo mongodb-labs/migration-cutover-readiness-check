@@ -10,6 +10,9 @@ import (
 )
 
 func TestReadURIFileRequiresOwnerOnlyPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not supported on Windows")
+	}
 	path := filepath.Join(t.TempDir(), "mongodb-uri")
 	if err := os.WriteFile(path, []byte("mongodb://user:pass@example/admin\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -40,6 +43,41 @@ func TestResolveURIRejectsMultipleSources(t *testing.T) {
 
 	if _, _, err := resolveURI(path, sourceURIEnv); err == nil {
 		t.Fatal("expected conflicting URI sources to be rejected")
+	}
+}
+
+func TestOutputFilesAreOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not supported on Windows")
+	}
+	testDir := t.TempDir()
+	paths := []string{
+		filepath.Join(testDir, "report.json"),
+		filepath.Join(testDir, "summary.csv"),
+		filepath.Join(testDir, "index_details.csv"),
+	}
+	for _, path := range paths {
+		if err := os.WriteFile(path, []byte("old output"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeJSON(paths[0], map[string]string{"status": "OK"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSummaryCSV(paths[1], []TaskResult{{Task: "test", Status: "OK", Message: "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeIndexDetailsFromQuickSummary(paths[2], []any{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != privateFileMode {
+			t.Errorf("%s permissions = %04o, want %04o", path, got, privateFileMode)
+		}
 	}
 }
 
