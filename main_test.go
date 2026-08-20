@@ -10,6 +10,9 @@ import (
 )
 
 func TestReadURIFileRequiresOwnerOnlyPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not supported on Windows")
+	}
 	path := filepath.Join(t.TempDir(), "mongodb-uri")
 	if err := os.WriteFile(path, []byte("mongodb://user:pass@example/admin\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -44,6 +47,9 @@ func TestResolveURIRejectsMultipleSources(t *testing.T) {
 }
 
 func TestOutputFilesAreOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not supported on Windows")
+	}
 	testDir := t.TempDir()
 	paths := []string{
 		filepath.Join(testDir, "report.json"),
