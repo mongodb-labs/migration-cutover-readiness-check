@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"embed"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -20,12 +22,23 @@ import (
 	"time"
 )
 
-const appVersion = "0.2.0"
+const appVersion = "0.3.0"
 
 const (
 	sourceURIEnv = "PRECUTOVER_SOURCE_URI"
 	destURIEnv   = "PRECUTOVER_DEST_URI"
 )
+
+// Task scripts are compiled into the binary so production runs cannot be
+// redirected to a modified script directory at runtime.
+//
+//go:embed tasks/*.js
+var embeddedTaskScripts embed.FS
+
+type embeddedTask struct {
+	path string
+	body []byte
+}
 
 type TaskResult struct {
 	Task       string      `json:"task"`
@@ -308,19 +321,20 @@ func scrubValue(v any) any {
 	}
 	return v
 }
-func readDirJS(dir string) ([]string, error) {
-	ents, err := os.ReadDir(dir)
+func readEmbeddedTasks() ([]embeddedTask, error) {
+	paths, err := iofs.Glob(embeddedTaskScripts, "tasks/*.js")
 	if err != nil {
 		return nil, err
 	}
-	var files []string
-	for _, e := range ents {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".js") {
-			files = append(files, filepath.Join(dir, e.Name()))
+	tasks := make([]embeddedTask, 0, len(paths))
+	for _, path := range paths {
+		body, err := embeddedTaskScripts.ReadFile(path)
+		if err != nil {
+			return nil, err
 		}
+		tasks = append(tasks, embeddedTask{path: path, body: body})
 	}
-	sort.Strings(files)
-	return files, nil
+	return tasks, nil
 }
 func writeJSON(path string, v any) error {
 	if path == "" {
@@ -451,14 +465,6 @@ func tailString(s string, n int) string {
 }
 
 func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string, warnThreshold float64, execTimeout time.Duration) TaskResult {
-	// JSON-marshal URIs so any character (quotes, backslashes, unicode) becomes a
-	// strictly valid JS string literal — safer than fmt's %q for cross-language
-	// quoting.
-	srcLit, _ := json.Marshal(sourceURI)
-	dstLit, _ := json.Marshal(destURI)
-	// Use var because task scripts may declare the injected globals themselves.
-	// In particular, chunk_distribution.js has a top-level var WARN_THRESHOLD.
-	bootstrap := fmt.Sprintf(`var SOURCE_URI=%s; var DEST_URI=%s; var WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
 	scriptBody, err := os.ReadFile(scriptPath)
 	if err != nil {
 		tr := TaskResult{
@@ -470,6 +476,18 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 		l.Error("read script failed", map[string]any{"file": scriptPath, "error": err.Error()})
 		return tr
 	}
+	return runScriptBody(l, mongoshPath, scriptPath, sourceURI, destURI, warnThreshold, execTimeout, scriptBody)
+}
+
+func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string, warnThreshold float64, execTimeout time.Duration, scriptBody []byte) TaskResult {
+	// JSON-marshal URIs so any character (quotes, backslashes, unicode) becomes a
+	// strictly valid JS string literal — safer than fmt's %q for cross-language
+	// quoting.
+	srcLit, _ := json.Marshal(sourceURI)
+	dstLit, _ := json.Marshal(destURI)
+	// Use var because task scripts may declare the injected globals themselves.
+	// In particular, chunk_distribution.js has a top-level var WARN_THRESHOLD.
+	bootstrap := fmt.Sprintf(`var SOURCE_URI=%s; var DEST_URI=%s; var WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
 	// execTimeout == 0 means "no timeout" — use a plain cancellable context so
 	// the process is only torn down when this function returns.
 	var ctx context.Context
@@ -805,7 +823,6 @@ func printTerminalSummary(results []TaskResult, jsonPath, csvPath string, hasInd
 func main() {
 	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use PRECUTOVER_SOURCE_URI)")
 	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use PRECUTOVER_DEST_URI)")
-	scriptsDir := flag.String("scripts-dir", "./tasks", "Directory with task .js files")
 	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
 	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
@@ -855,7 +872,7 @@ func main() {
 
 	fmt.Printf("Logging to %s\n", logger.Path)
 	logger.Info("starting precutover", map[string]any{
-		"version": appVersion, "scriptsDir": *scriptsDir, "warnThreshold": *warnThreshold,
+		"version": appVersion, "taskSource": "embedded", "warnThreshold": *warnThreshold,
 		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "logFile": logger.Path,
 	})
 	logger.Debug("uri inputs", map[string]any{"source": sourceURIMethod, "destination": destURIMethod})
@@ -867,24 +884,24 @@ func main() {
 		os.Exit(1)
 	}
 
-	files, err := readDirJS(*scriptsDir)
+	tasks, err := readEmbeddedTasks()
 	if err != nil {
-		logger.Error("scripts discovery failed", map[string]any{"dir": *scriptsDir, "error": err.Error()})
+		logger.Error("embedded task loading failed", map[string]any{"error": err.Error()})
 		fmt.Fprintln(os.Stderr, err.Error())
 		os.Exit(1)
 	}
-	logger.Debug("discovered scripts", map[string]any{"count": len(files)})
+	logger.Debug("loaded embedded scripts", map[string]any{"count": len(tasks)})
 
 	var results []TaskResult
-	for _, f := range files {
+	for _, task := range tasks {
 		t := *execTimeout
 		if !execTimeoutExplicit {
-			if override, ok := perScriptTimeout[filepath.Base(f)]; ok {
+			if override, ok := perScriptTimeout[filepath.Base(task.path)]; ok {
 				t = override
 			}
 		}
-		tr := runScript(logger, mongoshPath, f, sourceURI, destURI, *warnThreshold, t)
-		tr.ScriptFile = filepath.Join(*scriptsDir, filepath.Base(f))
+		tr := runScriptBody(logger, mongoshPath, task.path, sourceURI, destURI, *warnThreshold, t, task.body)
+		tr.ScriptFile = task.path
 		results = append(results, tr)
 	}
 

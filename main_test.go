@@ -34,6 +34,24 @@ func TestReadURIFileRequiresOwnerOnlyPermissions(t *testing.T) {
 	}
 }
 
+func TestEmbeddedTasksAreAvailable(t *testing.T) {
+	tasks, err := readEmbeddedTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 6 {
+		t.Fatalf("embedded task count = %d, want 6", len(tasks))
+	}
+	for _, task := range tasks {
+		if len(task.body) == 0 {
+			t.Errorf("embedded task %s has empty source", task.path)
+		}
+		if !strings.HasPrefix(task.path, "tasks/") || !strings.HasSuffix(task.path, ".js") {
+			t.Errorf("unexpected embedded task path: %s", task.path)
+		}
+	}
+}
+
 func TestResolveURIRejectsMultipleSources(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mongodb-uri")
 	if err := os.WriteFile(path, []byte("mongodb://file-value/admin"), 0o600); err != nil {
