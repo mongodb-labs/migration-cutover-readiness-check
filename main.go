@@ -217,13 +217,6 @@ func sanitizeURIFallback(u string) string {
 	}
 	return sanitized
 }
-func sanitizeArgValueIfURI(s string) string {
-	if strings.HasPrefix(s, "mongodb://") || strings.HasPrefix(s, "mongodb+srv://") {
-		return sanitizeURI(s)
-	}
-	return s
-}
-
 func readURIFile(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
