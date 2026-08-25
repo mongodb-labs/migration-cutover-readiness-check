@@ -122,7 +122,6 @@ For a full run that also writes a JSON report and a customer-friendly summary CS
 | --- | --- | --- | --- |
 | `--source-uri-file` | If a source URI is needed and `PRECUTOVER_SOURCE_URI` is unset | empty | Read the source URI from an owner-only file. Required by source-vs-destination checks. |
 | `--dest-uri-file` | If `PRECUTOVER_DEST_URI` is unset | empty | Read the destination URI from an owner-only file. |
-| `--scripts-dir` | No | `./tasks` | Directory containing task `.js` files. |
 | `--warn-threshold` | No | `0.25` | Tolerance for ratio/imbalance checks. Must be in `(0,1)`. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
 | `--out` | No | stdout | File path for the aggregate JSON report. |
@@ -224,7 +223,7 @@ Written to `--out` (or stdout). One object with a `results[]` array, one entry p
 
 ```json
 {
-  "preCutoverVersion": "0.2.0",
+  "preCutoverVersion": "0.3.0",
   "results": [
     {
       "task": "storage_size_compare",
@@ -305,14 +304,12 @@ Everything below this line is for people working **on** the tool, not just using
 ```bash
 precutover/
 ├─ main.go                         # Go runner
-├─ tasks/                          # mongosh mini-scripts (each one is a check)
+├─ tasks/                          # embedded mongosh mini-scripts (each one is a check)
 │  ├─ check_balancer.js            # destination balancer state
 │  ├─ check_free_disk_space.js     # destination free disk space
 │  ├─ chunk_distribution.js        # destination shard chunk/data balance
 │  ├─ index_count.js               # source vs destination index definitions
-│  ├─ node_instability_risk.js     # destination RAM/tcmalloc risk signals
 │  └─ storage_size.js              # source vs destination storage usage
-├─ notes/                          # working notes and task explanations
 ├─ go.mod
 └─ precutover                      # compiled binary, if built locally (gitignored)
 ```
@@ -336,16 +333,17 @@ GOOS=linux   GOARCH=arm64 go build -o precutover-linux-arm64
 
 ### How Tasks Are Executed
 
-For each task file, the runner starts:
+The task scripts are embedded into the compiled binary with `embed.FS`. For each
+embedded task, the runner starts:
 
 ```bash
 mongosh --nodb --quiet --norc
 ```
 
-The runner reads the task file itself and writes a JSON-encoded bootstrap defining
-`SOURCE_URI`, `DEST_URI`, and `WARN_THRESHOLD`, followed by the task source, to
-`mongosh` over stdin. No URI-bearing path or environment variable is passed to the
-child.
+The runner writes a JSON-encoded bootstrap defining `SOURCE_URI`, `DEST_URI`, and
+`WARN_THRESHOLD`, followed by the embedded task source, to `mongosh` over stdin. No
+external task directory or URI-bearing path is used at runtime, and no URI-bearing
+environment variable is passed to the child.
 Each task should print exactly one JSON object on stdout. The runner extracts the
 first parseable JSON object from stdout and is tolerant of warm-up noise above it.
 
@@ -391,12 +389,13 @@ Create `tasks/your_task.js`:
 })();
 ```
 
-Drop it into `./tasks` and rerun the binary. Rebuilding is **not** required when only task scripts change — the Go binary discovers `.js` files at runtime.
+Drop it into `./tasks` and rebuild the binary. Task scripts are embedded at build time,
+so changing a script without rebuilding does not change the binary's behavior.
 
 If your script is expected to be unusually slow on large clusters (e.g. catalog scans across thousands of namespaces), add a tuned default to `perScriptTimeout` in `main.go`. Users without `--exec-timeout` set will then get the right default automatically.
 
 ### Versioning Convention
 
-- Patch version (`1.0.1`) — task scripts added or modified only.
+- Patch version (`1.0.1`) — non-runner changes with no embedded task behavior change.
 - Minor version (`1.1.0`) — runner behavior changes in `main.go`.
 - Major version (`2.0.0`) — breaking CLI or output changes.
