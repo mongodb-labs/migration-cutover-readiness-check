@@ -22,7 +22,7 @@ The tool is read-only. It never writes to either cluster.
 
 ## Install
 
-> **Both options below require `mongosh` to be installed and on your `PATH`** — the tool shells out to it for every check, regardless of how you obtained the binary. See [Prerequisites](#prerequisites) for the full list of runtime requirements.
+> **Both options below require `mongosh` to be installed** — the tool shells out to it for every check. By default it is resolved on your `PATH`; use `--mongosh-path` for an explicit installation. See [Prerequisites](#prerequisites) for the full list of runtime requirements.
 
 ### Option 1 — Download a pre-built binary (recommended)
 
@@ -55,7 +55,7 @@ You need Go 1.25+ installed. See the [For Contributors](#for-contributors) secti
 
 You'll need the following on the machine where you run the tool:
 
-- **`mongosh`** available on your `PATH`. The tool shells out to `mongosh` for every check.
+- **`mongosh`** installed. The tool shells out to `mongosh` for every check; it is resolved on your `PATH` unless `--mongosh-path` is provided.
 - **Network access** from this machine to both clusters.
 - **A MongoDB user** with enough privileges for the checks. Depending on which scripts run, this can include:
   - `listDatabases`
@@ -125,6 +125,7 @@ For a full run that also writes a JSON report and a customer-friendly summary CS
 | `--warn-threshold` | No | `0.25` | Tolerance for ratio/imbalance checks. Must be in `(0,1)`. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
 | `--out` | No | stdout | File path for the aggregate JSON report. |
+| `--mongosh-path` | No | `mongosh` on `PATH` | Explicit path or executable name for `mongosh`. Useful when multiple versions are installed. |
 | `--csv-out` | No | empty | File path for the summary CSV. |
 
 ### Supplying Connection Strings Securely
@@ -223,7 +224,7 @@ Written to `--out` (or stdout). One object with a `results[]` array, one entry p
 
 ```json
 {
-  "preCutoverVersion": "0.3.0",
+  "preCutoverVersion": "0.4.0",
   "results": [
     {
       "task": "storage_size_compare",
@@ -283,7 +284,7 @@ when reused.
 
 ## Troubleshooting
 
-**`mongosh not found`** — Install mongosh and make sure it's on your `PATH`. Run `which mongosh` to confirm.
+**`mongosh executable not found`** — Install mongosh, make sure it is on your `PATH`, or provide its location with `--mongosh-path /absolute/path/to/mongosh`.
 
 **`Failed to connect to destination: ...`** — The URI is wrong, the user can't authenticate, or the network blocks the connection. The URI in the error message is masked, so check the one you passed on the command line.
 
@@ -396,6 +397,5 @@ If your script is expected to be unusually slow on large clusters (e.g. catalog 
 
 ### Versioning Convention
 
-- Patch version (`1.0.1`) — non-runner changes with no embedded task behavior change.
 - Minor version (`1.1.0`) — runner behavior changes in `main.go`.
 - Major version (`2.0.0`) — breaking CLI or output changes.
