@@ -295,10 +295,6 @@ func environmentWithout(env []string, names ...string) []string {
 }
 
 func resolveMongoshPath(requested string) (string, error) {
-	requested = strings.TrimSpace(requested)
-	if requested == "" {
-		return exec.LookPath("mongosh")
-	}
 	return exec.LookPath(requested)
 }
 
@@ -831,7 +827,7 @@ func printTerminalSummary(results []TaskResult, jsonPath, csvPath string, hasInd
 func main() {
 	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use PRECUTOVER_SOURCE_URI)")
 	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use PRECUTOVER_DEST_URI)")
-	mongoshPathFlag := flag.String("mongosh-path", "", "Path or PATH name of the mongosh executable (defaults to mongosh on PATH)")
+	mongoshPathFlag := flag.String("mongosh-path", "mongosh", "Path or PATH name of the mongosh executable")
 	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
 	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
