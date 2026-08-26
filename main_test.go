@@ -52,6 +52,23 @@ func TestEmbeddedTasksAreAvailable(t *testing.T) {
 	}
 }
 
+func TestResolveMongoshPathAcceptsExplicitExecutable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a POSIX executable")
+	}
+	path := filepath.Join(t.TempDir(), "mongosh-test")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveMongoshPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != path {
+		t.Fatalf("resolved path = %q, want %q", got, path)
+	}
+}
+
 func TestResolveURIRejectsMultipleSources(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mongodb-uri")
 	if err := os.WriteFile(path, []byte("mongodb://file-value/admin"), 0o600); err != nil {
