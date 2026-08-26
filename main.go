@@ -22,7 +22,7 @@ import (
 	"time"
 )
 
-const appVersion = "0.3.0"
+const appVersion = "0.4.0"
 
 const (
 	sourceURIEnv = "PRECUTOVER_SOURCE_URI"
@@ -292,6 +292,10 @@ func environmentWithout(env []string, names ...string) []string {
 		out = append(out, entry)
 	}
 	return out
+}
+
+func resolveMongoshPath(requested string) (string, error) {
+	return exec.LookPath(requested)
 }
 
 // Matches mongodb:// or mongodb+srv:// URIs embedded anywhere in free-form text
@@ -823,6 +827,7 @@ func printTerminalSummary(results []TaskResult, jsonPath, csvPath string, hasInd
 func main() {
 	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use PRECUTOVER_SOURCE_URI)")
 	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use PRECUTOVER_DEST_URI)")
+	mongoshPathFlag := flag.String("mongosh-path", "mongosh", "Path or PATH name of the mongosh executable")
 	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
 	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
@@ -877,10 +882,10 @@ func main() {
 	})
 	logger.Debug("uri inputs", map[string]any{"source": sourceURIMethod, "destination": destURIMethod})
 
-	mongoshPath, err := exec.LookPath("mongosh")
+	mongoshPath, err := resolveMongoshPath(*mongoshPathFlag)
 	if err != nil {
-		logger.Error("mongosh not found", map[string]any{"error": err.Error()})
-		fmt.Fprintln(os.Stderr, "mongosh not found")
+		logger.Error("mongosh lookup failed", map[string]any{"requested": *mongoshPathFlag, "error": err.Error()})
+		fmt.Fprintf(os.Stderr, "mongosh executable not found: %v\n", err)
 		os.Exit(1)
 	}
 
