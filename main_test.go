@@ -69,6 +69,14 @@ func TestResolveMongoshPathAcceptsExplicitExecutable(t *testing.T) {
 	}
 }
 
+func TestResolveMongoshPathRejectsExplicitEmptyValue(t *testing.T) {
+	for _, value := range []string{"", "   "} {
+		if _, err := resolveMongoshPath(value); err == nil {
+			t.Fatalf("expected executable value %q to fail", value)
+		}
+	}
+}
+
 func TestResolveURIRejectsMultipleSources(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mongodb-uri")
 	if err := os.WriteFile(path, []byte("mongodb://file-value/admin"), 0o600); err != nil {
