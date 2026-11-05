@@ -192,6 +192,13 @@ Reads `config.settings` for `{ _id: "balancer" }` on the destination. Returns `W
 ### `check_free_disk_space.js` — Free disk
 Reports per-node free disk space on the destination via `admin.stats()` (`fsUsedSize` / `fsTotalSize`). Warns when any node's free fraction falls below `WARN_THRESHOLD`. Returns `SKIP` when no node reports those fields (in-memory engine, very old server, some managed environments). Detects the destination server version and only sends the `freeStorage: 1` option on MongoDB 4.4+.
 
+### `check_cluster_stability.js` — Cluster stability
+Samples `getDiagnosticData` twice, one second apart, on every data-bearing member of a replica set. For sharded destinations, it discovers and samples each listed replica-set primary, including the config replica set when listed. The report includes system memory, CPU user and iowait, disk average queue lengths, WiredTiger cache fill ratios, and tcmalloc pageheap fragmentation. Arbiters are excluded.
+
+The check warns when available memory is below 10%, CPU user exceeds 75%, CPU iowait exceeds 5%, average disk queue length exceeds 10, WiredTiger cache fill exceeds 85%, or dirty leaf cache fill exceeds 5%. Missing CPU, disk-queue, or WiredTiger metrics are reported as unavailable and produce an overall `WARN`; missing required memory metrics make that member unavailable. `getDiagnosticData` and `replSetGetStatus` permissions are required. For sharded clusters, the user also needs `listShards` access and direct network connectivity to the shard nodes.
+
+For Atlas MongoDB 9 destinations, an advertised member port of `27117` is rewritten to `27017` by default. Set the optional `modifyPort` global to `false` to disable this rewrite. `SHARD_DIRECT_PORT`, when set, overrides the port for direct shard connections.
+
 ---
 
 ## Output
@@ -308,6 +315,7 @@ precutover/
 ├─ tasks/                          # embedded mongosh mini-scripts (each one is a check)
 │  ├─ check_balancer.js            # destination balancer state
 │  ├─ check_free_disk_space.js     # destination free disk space
+│  ├─ check_cluster_stability.js   # destination member stability metrics
 │  ├─ chunk_distribution.js        # destination shard chunk/data balance
 │  ├─ index_count.js               # source vs destination index definitions
 │  └─ storage_size.js              # source vs destination storage usage
