@@ -20,9 +20,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/schollz/progressbar/v3"
+	"golang.org/x/term"
 )
 
-const appVersion = "0.4.0"
+const appVersion = "0.7.0"
 
 const (
 	sourceURIEnv = "PRECUTOVER_SOURCE_URI"
@@ -131,6 +134,52 @@ func (l *TextLogger) Info(msg string, f map[string]any)  { l.log("INFO", msg, f)
 func (l *TextLogger) Debug(msg string, f map[string]any) { l.log("DEBUG", msg, f) }
 func (l *TextLogger) Warn(msg string, f map[string]any)  { l.log("WARN", msg, f) }
 func (l *TextLogger) Error(msg string, f map[string]any) { l.log("ERROR", msg, f) }
+
+func runTaskWithProgress(writer io.Writer, interactive bool, completed, total int, scriptPath string, run func() TaskResult) TaskResult {
+	started := time.Now()
+	taskName := strings.TrimSuffix(filepath.Base(scriptPath), filepath.Ext(scriptPath))
+	frames := []string{"|", "/", "-", "\\"}
+	frame := 0
+	interval := 30 * time.Second
+	var bar *progressbar.ProgressBar
+	if interactive {
+		interval = 250 * time.Millisecond
+		bar = progressbar.NewOptions(total,
+			progressbar.OptionSetWriter(writer),
+			progressbar.OptionSetWidth(10),
+			progressbar.OptionShowCount(),
+			progressbar.OptionSetPredictTime(false),
+			progressbar.OptionSetElapsedTime(false),
+		)
+	}
+	elapsed := func() time.Duration { return time.Since(started).Round(time.Second) }
+	render := func() {
+		if bar != nil {
+			bar.Describe(fmt.Sprintf("%s %s (%s)", frames[frame%len(frames)], taskName, elapsed()))
+			_ = bar.Set(completed)
+		} else {
+			fmt.Fprintf(writer, "[%d/%d] RUNNING %s (%s elapsed)\n", completed+1, total, taskName, elapsed())
+		}
+		frame++
+	}
+	render()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	resultCh := make(chan TaskResult, 1)
+	go func() { resultCh <- run() }()
+	for {
+		select {
+		case <-ticker.C:
+			render()
+		case result := <-resultCh:
+			if bar != nil {
+				_ = bar.Clear()
+			}
+			fmt.Fprintf(writer, "[%d/%d] %-5s %s (%s)\n", completed+1, total, strings.ToUpper(result.Status), taskName, elapsed())
+			return result
+		}
+	}
+}
 
 // ---------------- Helpers ----------------
 
@@ -480,18 +529,19 @@ func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string
 		l.Error("read script failed", map[string]any{"file": scriptPath, "error": err.Error()})
 		return tr
 	}
-	return runScriptBody(l, mongoshPath, scriptPath, sourceURI, destURI, warnThreshold, execTimeout, scriptBody)
+	return runScriptBody(l, mongoshPath, scriptPath, sourceURI, destURI, warnThreshold, execTimeout, scriptBody, "mongosync-precommit")
 }
 
-func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string, warnThreshold float64, execTimeout time.Duration, scriptBody []byte) TaskResult {
+func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string, warnThreshold float64, execTimeout time.Duration, scriptBody []byte, indexMode string) TaskResult {
 	// JSON-marshal URIs so any character (quotes, backslashes, unicode) becomes a
 	// strictly valid JS string literal — safer than fmt's %q for cross-language
 	// quoting.
 	srcLit, _ := json.Marshal(sourceURI)
 	dstLit, _ := json.Marshal(destURI)
+	indexModeLit, _ := json.Marshal(indexMode)
 	// Use var because task scripts may declare the injected globals themselves.
 	// In particular, chunk_distribution.js has a top-level var WARN_THRESHOLD.
-	bootstrap := fmt.Sprintf(`var SOURCE_URI=%s; var DEST_URI=%s; var WARN_THRESHOLD=%v;`, srcLit, dstLit, warnThreshold)
+	bootstrap := fmt.Sprintf(`var SOURCE_URI=%s; var DEST_URI=%s; var WARN_THRESHOLD=%v; var INDEX_COMPARISON_MODE=%s;`, srcLit, dstLit, warnThreshold, indexModeLit)
 	// execTimeout == 0 means "no timeout" — use a plain cancellable context so
 	// the process is only torn down when this function returns.
 	var ctx context.Context
@@ -830,9 +880,16 @@ func main() {
 	mongoshPathFlag := flag.String("mongosh-path", "mongosh", "Path or PATH name of the mongosh executable")
 	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
+	strict := flag.Bool("strict", false, "Disable pre-cutover index allowances and require exact index attributes; use after cutover")
+	noProgress := flag.Bool("no-progress", false, "Disable live task progress on stderr")
 	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
 	execTimeout := flag.Duration("exec-timeout", 5*time.Minute, "Per-script execution timeout (e.g. 30s, 2m, 10m). 0 disables the timeout. When unset, per-script defaults apply for known catalog-heavy checks.")
 	flag.Parse()
+
+	indexMode := "mongosync-precommit"
+	if *strict {
+		indexMode = "strict"
+	}
 
 	sourceURI, sourceURIMethod, err := resolveURI(*sourceURIFile, sourceURIEnv)
 	if err != nil {
@@ -877,7 +934,7 @@ func main() {
 
 	fmt.Printf("Logging to %s\n", logger.Path)
 	logger.Info("starting precutover", map[string]any{
-		"version": appVersion, "taskSource": "embedded", "warnThreshold": *warnThreshold,
+		"version": appVersion, "taskSource": "embedded", "warnThreshold": *warnThreshold, "indexMode": indexMode,
 		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "logFile": logger.Path,
 	})
 	logger.Debug("uri inputs", map[string]any{"source": sourceURIMethod, "destination": destURIMethod})
@@ -897,15 +954,27 @@ func main() {
 	}
 	logger.Debug("loaded embedded scripts", map[string]any{"count": len(tasks)})
 
+	interactiveProgress := term.IsTerminal(int(os.Stderr.Fd())) && os.Getenv("TERM") != "dumb"
+	if width, _, err := term.GetSize(int(os.Stderr.Fd())); err == nil && width < 70 {
+		interactiveProgress = false
+	}
 	var results []TaskResult
-	for _, task := range tasks {
+	for taskIndex, task := range tasks {
 		t := *execTimeout
 		if !execTimeoutExplicit {
 			if override, ok := perScriptTimeout[filepath.Base(task.path)]; ok {
 				t = override
 			}
 		}
-		tr := runScriptBody(logger, mongoshPath, task.path, sourceURI, destURI, *warnThreshold, t, task.body)
+		run := func() TaskResult {
+			return runScriptBody(logger, mongoshPath, task.path, sourceURI, destURI, *warnThreshold, t, task.body, indexMode)
+		}
+		var tr TaskResult
+		if *noProgress {
+			tr = run()
+		} else {
+			tr = runTaskWithProgress(os.Stderr, interactiveProgress, taskIndex, len(tasks), task.path, run)
+		}
 		tr.ScriptFile = task.path
 		results = append(results, tr)
 	}

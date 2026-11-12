@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -67,6 +70,191 @@ func TestEmbeddedTasksAreAvailable(t *testing.T) {
 		}
 		if !strings.HasPrefix(task.path, "tasks/") || !strings.HasSuffix(task.path, ".js") {
 			t.Errorf("unexpected embedded task path: %s", task.path)
+		}
+	}
+}
+
+func TestIndexCountComparison(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required for index comparison regression tests")
+	}
+	output, err := exec.Command(nodePath, "--test", "testdata/index_count.test.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("index comparison regression tests failed: %v\n%s", err, output)
+	}
+}
+
+func TestClusterStabilitySummary(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required for cluster stability regression tests")
+	}
+	output, err := exec.Command(nodePath, "--test", "testdata/cluster_stability.test.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("cluster stability regression tests failed: %v\n%s", err, output)
+	}
+}
+
+func TestTaskProgressReportsEveryResult(t *testing.T) {
+	for _, interactive := range []bool{false, true} {
+		for _, taskStatus := range []string{"OK", "WARN", "ERROR", "SKIP"} {
+			t.Run(fmt.Sprintf("interactive=%t/%s", interactive, taskStatus), func(t *testing.T) {
+				var output bytes.Buffer
+				want := TaskResult{Task: "example", Status: taskStatus, Message: "details remain in the report"}
+				got := runTaskWithProgress(&output, interactive, 6, 7, "tasks/example.js", func() TaskResult { return want })
+				if got.Task != want.Task || got.Status != want.Status || got.Message != want.Message {
+					t.Fatalf("result changed: got %+v, want %+v", got, want)
+				}
+				text := output.String()
+				if !strings.Contains(text, "[7/7] "+taskStatus) || !strings.Contains(text, "example (") || !strings.HasSuffix(text, "\n") {
+					t.Fatalf("missing completion progress: %q", text)
+				}
+				if strings.Contains(text, want.Message) {
+					t.Fatal("progress should not print task data or error details")
+				}
+				if !interactive && (!strings.Contains(text, "[7/7] RUNNING example") || strings.ContainsAny(text, "\r\x1b")) {
+					t.Fatalf("redirected progress must be plain lines: %q", text)
+				}
+			})
+		}
+	}
+}
+
+type progressRefreshWriter struct {
+	bytes.Buffer
+	refreshed chan struct{}
+}
+
+func (writer *progressRefreshWriter) Write(data []byte) (int, error) {
+	if strings.Contains(string(data), "/ index_count") {
+		select {
+		case writer.refreshed <- struct{}{}:
+		default:
+		}
+	}
+	return writer.Buffer.Write(data)
+}
+
+func (writer *progressRefreshWriter) WriteString(text string) (int, error) {
+	return writer.Write([]byte(text))
+}
+
+func TestTaskProgressRefreshesWhileTaskIsRunning(t *testing.T) {
+	writer := &progressRefreshWriter{refreshed: make(chan struct{}, 1)}
+	release := make(chan struct{})
+	finished := make(chan TaskResult, 1)
+	go func() {
+		finished <- runTaskWithProgress(writer, true, 4, 7, "tasks/index_count.js", func() TaskResult {
+			<-release
+			return TaskResult{Status: "OK"}
+		})
+	}()
+	select {
+	case <-writer.refreshed:
+	case <-time.After(5 * time.Second):
+		close(release)
+		<-finished
+		t.Fatalf("progress did not refresh while the task was blocked: %q", writer.String())
+	}
+	close(release)
+	result := <-finished
+	if result.Status != "OK" || !strings.Contains(writer.String(), "[5/7] OK") {
+		t.Fatalf("missing final result: %q", writer.String())
+	}
+}
+
+func TestCLIProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a POSIX shell")
+	}
+	tempDir := t.TempDir()
+	binaryPath := filepath.Join(tempDir, "precutover")
+	if output, err := exec.Command("go", "build", "-o", binaryPath, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, output)
+	}
+	helperPath := filepath.Join(tempDir, "fake-mongosh")
+	helper := `#!/bin/sh
+input=$(/bin/cat)
+case "$input" in
+  *"var INDEX_COMPARISON_MODE=\"$EXPECTED_INDEX_MODE\";"*) ;;
+  *) printf '%s\n' 'Unexpected comparison mode' >&2; exit 1 ;;
+esac
+printf '%s\n' '{"task":"fake","status":"OK","message":"completed"}'
+`
+	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(sourceURIEnv, "mongodb://source.example/admin")
+	t.Setenv(destURIEnv, "mongodb://destination.example/admin")
+	tasks, err := readEmbeddedTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, testCase := range []struct{ noProgress, strict bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		noProgress := testCase.noProgress
+		t.Run(fmt.Sprintf("no-progress=%t/strict=%t", noProgress, testCase.strict), func(t *testing.T) {
+			reportPath := filepath.Join(tempDir, fmt.Sprintf("report-%t-%t.json", noProgress, testCase.strict))
+			args := []string{"--mongosh-path", helperPath, "--out", reportPath}
+			expectedMode := "mongosync-precommit"
+			if testCase.strict {
+				args = append(args, "--strict")
+				expectedMode = "strict"
+			}
+			if noProgress {
+				args = append(args, "--no-progress")
+			}
+			command := exec.Command(binaryPath, args...)
+			command.Dir = tempDir
+			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE="+expectedMode)
+			var stderr bytes.Buffer
+			command.Stderr = &stderr
+			stdout, err := command.Output()
+			if err != nil {
+				t.Fatalf("run CLI: %v\n%s", err, stderr.String())
+			}
+			if strings.Contains(string(stdout), "RUNNING") || strings.Contains(string(stdout), "[1/") {
+				t.Fatalf("progress leaked to stdout: %s", stdout)
+			}
+			if noProgress {
+				if stderr.Len() != 0 {
+					t.Fatalf("--no-progress wrote to stderr: %q", stderr.String())
+				}
+			} else {
+				if !strings.Contains(stderr.String(), fmt.Sprintf("[1/%d] RUNNING", len(tasks))) ||
+					!strings.Contains(stderr.String(), fmt.Sprintf("[%d/%d] OK", len(tasks), len(tasks))) {
+					t.Fatalf("missing CLI progress: %q", stderr.String())
+				}
+				if strings.ContainsAny(stderr.String(), "\r\x1b") {
+					t.Fatalf("redirected progress contains terminal controls: %q", stderr.String())
+				}
+			}
+			data, err := os.ReadFile(reportPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report JSONReport
+			if err := json.Unmarshal(data, &report); err != nil {
+				t.Fatal(err)
+			}
+			if len(report.Results) != len(tasks) {
+				t.Fatalf("report has %d results, want %d", len(report.Results), len(tasks))
+			}
+			for _, result := range report.Results {
+				if result.Status != "OK" {
+					t.Fatalf("task did not receive mode %q: %+v", expectedMode, result)
+				}
+			}
+		})
+	}
+	help, err := exec.Command(binaryPath, "--help").CombinedOutput()
+	if err != nil || !strings.Contains(string(help), "-strict") || strings.Contains(string(help), "-index-mode") {
+		t.Fatalf("unexpected CLI help: %v\n%s", err, help)
+	}
+	for _, args := range [][]string{{"--strict=invalid"}, {"--index-mode", "strict"}} {
+		output, err := exec.Command(binaryPath, args...).CombinedOutput()
+		if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 2 {
+			t.Fatalf("invalid flags %v were not rejected: %v\n%s", args, err, output)
 		}
 	}
 }
@@ -244,6 +432,21 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 	}
 	if !strings.Contains(taskText, `print(JSON.stringify({task: "unused"}));`) {
 		t.Fatal("task body was not delivered through stdin")
+	}
+	if !strings.Contains(taskText, `var INDEX_COMPARISON_MODE="mongosync-precommit";`) {
+		t.Fatal("default index comparison mode was not delivered through stdin")
+	}
+
+	result = runScriptBody(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second, []byte(`print(JSON.stringify({task: "unused"}));`), "strict")
+	if result.Status != "OK" {
+		t.Fatalf("runScriptBody returned %s: %s", result.Status, result.Message)
+	}
+	taskInput, err = os.ReadFile(taskCapturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(taskInput), `var INDEX_COMPARISON_MODE="strict";`) {
+		t.Fatal("strict index comparison mode was not delivered through stdin")
 	}
 
 	t.Setenv("FAKE_MONGOSH_FAIL", "1")

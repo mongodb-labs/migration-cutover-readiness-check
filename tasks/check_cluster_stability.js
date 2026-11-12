@@ -507,6 +507,29 @@
     }
   }
 
+  function memberWarningSummary(member) {
+    const measurements = {
+      "low system memory available": `${member.systemMemoryAvailablePercent}%`,
+      "high system CPU user": `${member.systemCPUUserPercent}%`,
+      "high system CPU iowait": `${member.systemCPUIOWaitPercent}%`,
+      "high WiredTiger cache fill ratio": `${member.ssWTCacheFillRatioPercent}%`,
+      "high WiredTiger dirty leaf cache fill ratio": `${member.ssWTCacheDirtyLeafFillRatioPercent}%`
+    };
+    for (const disk of member.diskAverageQueueLengths || []) {
+      measurements[`high average disk queue length on ${disk.device}`] = String(disk.averageQueueLength);
+    }
+    const details = (member.warnings || []).map(warning =>
+      Object.prototype.hasOwnProperty.call(measurements, warning)
+        ? `${warning} (${measurements[warning]})`
+        : warning
+    );
+    if (member.error) details.push(String(member.error).replace(/\s+/g, " "));
+    const identity = [member.state];
+    if (member.shard !== undefined) identity.push(`shard=${member.shard}`);
+    if (member.replicaSet !== undefined) identity.push(`replicaSet=${member.replicaSet}`);
+    return `${member.host} (${identity.join(", ")}): ${details.join(", ")}`;
+  }
+
   let message;
   let status;
   const thresholdWarnings = [];
@@ -525,6 +548,8 @@
   if (thresholdWarnings.length > 0) {
     status = "WARN";
     message = thresholdWarnings.join("; ") + ".";
+    const affectedMembers = nodeResults.filter(member => member.status === "WARN" || member.status === "UNAVAILABLE");
+    message += " Affected members: " + affectedMembers.map(memberWarningSummary).join("; ") + ".";
   } else {
     status = "OK";
     message = `All memory, CPU, disk queue, and WiredTiger cache thresholds are within limits on all ${members.length} data-bearing member(s).`;

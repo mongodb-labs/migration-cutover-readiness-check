@@ -83,7 +83,8 @@ owner-only permissions (`0600` or stricter). Raw connection strings are delibera
 not accepted as command-line arguments because process arguments can be visible to
 other users through `ps` or `/proc/<pid>/cmdline`.
 
-The tool prints progress to `precutover.log` and a final verdict to your terminal:
+The tool writes activity logs to `precutover.log`, shows live task progress on
+stderr, and prints a final verdict to your terminal:
 
 ```
  All 5 checks passed. You’re good to cut over.
@@ -123,6 +124,8 @@ For a full run that also writes a JSON report and a customer-friendly summary CS
 | `--source-uri-file` | If a source URI is needed and `PRECUTOVER_SOURCE_URI` is unset | empty | Read the source URI from an owner-only file. Required by source-vs-destination checks. |
 | `--dest-uri-file` | If `PRECUTOVER_DEST_URI` is unset | empty | Read the destination URI from an owner-only file. |
 | `--warn-threshold` | No | `0.25` | Tolerance for ratio/imbalance checks. Must be in `(0,1)`. |
+| `--strict` | No | `false` | Disable the default pre-cutover index allowances and require exact index attributes. Use after cutover to verify restored attributes. |
+| `--no-progress` | No | `false` | Disable live task progress on stderr. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
 | `--out` | No | stdout | File path for the aggregate JSON report. |
 | `--mongosh-path` | No | `mongosh` on `PATH` | Explicit path or executable name for `mongosh`. Useful when multiple versions are installed. |
@@ -178,6 +181,48 @@ Compares total and per-database storage between source and destination using `li
 ### `index_count.js` — Index parity
 Compares **index definitions** (not just names) between source and destination across every user database. Considers key order and important options like `unique`, `sparse`, TTL, partial filters, collation, wildcard projection, text-index options, and weights. Warns if any namespace has indexes on source that are missing on destination, or extras on destination that don't exist on source.
 
+Both comparison modes exclude the mongosync metadata database `__mdb_internal_mongosync`
+and databases beginning with `__mdb_internal_mongosync_verifier`. The excluded names
+are recorded under `data.excludedDatabases.source` and `.destination`; no databases
+or indexes are deleted.
+
+Pre-cutover handling is enabled by default. No migration-mode flag is needed:
+
+```bash
+./precutover \
+  --source-uri-file ./source-uri \
+  --dest-uri-file ./destination-uri \
+  --out ./precommit_report.json \
+  --csv-out ./precommit_summary.csv
+```
+
+The default accepts only these documented, directional changes on otherwise
+matching indexes: source `unique: true` or `hidden: true` temporarily becoming
+false/absent on the destination, and a source TTL temporarily becoming
+`expireAfterSeconds: 2147483647` on the destination. It still warns about missing
+or extra indexes, different keys or key order, unexpected TTL values, and other
+option differences. Index matching is one-to-one, including when multiple indexes
+use the same keys.
+
+Add `--strict` to disable these allowances and require the original unique, TTL,
+and hidden attributes. This flag does not change other checks or their thresholds;
+mongosync metadata remains excluded in both modes.
+
+Recognized changes are recorded in `data.expectedDifferences` rather than counted
+as missing/extra indexes. `data.comparisonMode` identifies the selected mode and
+`data.summary.expectedMongosyncDifferences` counts the affected matched indexes.
+See [Mongosync's temporary index changes](https://www.mongodb.com/docs/mongosync/current/reference/mongosync-behavior/#temporary-changes-to-collection-characteristics).
+
+The compatibility rules currently reflect documented mongosync behavior. Other
+migration tools must preserve index definitions or use these same transformations;
+unexpected differences still warn. The report retains the internal comparison-mode
+value `mongosync-precommit` for these rules and `strict` when `--strict` is supplied.
+
+The runner does not detect migration state. An `OK` before cutover is not permission
+to send application traffic to the destination. After the migration has finalized
+(for mongosync, `COMMITTED` and `canWrite: true`), rerun with `--strict` to verify
+restored index options.
+
 ### `chunk_distribution.js` — Shard balance
 Checks how data is distributed across shards on the destination, **version-aware**:
 - On MongoDB **6.0+** destinations, the balancer equalizes data **size** per shard (not chunk count), so the verdict uses `collStats` per-shard bytes. Chunk counts are still shown as a secondary read-out.
@@ -197,11 +242,37 @@ Samples `getDiagnosticData` twice, one second apart, on every data-bearing membe
 
 The check warns when available memory is below 10%, CPU user exceeds 75%, CPU iowait exceeds 5%, average disk queue length exceeds 10, WiredTiger cache fill exceeds 85%, or dirty leaf cache fill exceeds 5%. Missing CPU, disk-queue, or WiredTiger metrics are reported as unavailable and produce an overall `WARN`; missing required memory metrics make that member unavailable. `getDiagnosticData` and `replSetGetStatus` permissions are required. For sharded clusters, the user also needs `listShards` access and direct network connectivity to the shard nodes.
 
+Warning summaries name each affected host and replica-set role alongside its
+measured values. Disk-queue warnings include the device name; sharded checks also
+include the shard and replica-set identifiers. Unavailable metrics or members are
+identified by host with the relevant reason. These details appear in the terminal
+verdict, JSON message, and summary CSV; the full measurements remain in `data.members`.
+
 For Atlas MongoDB 9 destinations, an advertised member port of `27117` is rewritten to `27017` by default. Set the optional `modifyPort` global to `false` to disable this rewrite. `SHARD_DIRECT_PORT`, when set, overrides the port for direct shard connections.
 
 ---
 
 ## Output
+
+### Live Progress
+
+On an interactive terminal, the runner shows a task-count progress bar, the current
+check, an animated activity indicator, and elapsed time for that check. The bar
+tracks completed checks, not documents scanned or a predicted finish time. A long
+index scan keeps refreshing even when no other check has finished.
+
+Every completed check prints its status, including skipped checks:
+
+```text
+[1/7] SKIP  check_balancer (1s)
+[2/7] OK    check_cluster_stability (5s)
+```
+
+Progress goes to stderr and does not change the JSON or CSV reports. Redirected
+output, `TERM=dumb`, and terminals narrower than 70 columns use plain start/end
+lines with a running update every 30 seconds. Add `--no-progress` to disable all
+task progress. Skipped checks count toward execution progress but remain excluded
+from the final report and verdict totals.
 
 ### Terminal Verdict
 
@@ -231,7 +302,7 @@ Written to `--out` (or stdout). One object with a `results[]` array, one entry p
 
 ```json
 {
-  "preCutoverVersion": "0.4.0",
+  "preCutoverVersion": "0.7.0",
   "results": [
     {
       "task": "storage_size_compare",
@@ -340,6 +411,22 @@ GOOS=linux   GOARCH=amd64 go build -o precutover-linux-amd64
 GOOS=linux   GOARCH=arm64 go build -o precutover-linux-arm64
 ```
 
+### Tests
+
+```bash
+go test ./...
+```
+
+Install Node.js 18+ to include the JavaScript index-comparison and stability-summary
+regression tests. The Go suite skips those tests when `node` is unavailable. To run them directly:
+
+```bash
+node --test testdata/*.test.js
+```
+
+These tests do not connect to MongoDB. Test fixtures live outside `tasks/` so they
+are not embedded as production checks.
+
 ### How Tasks Are Executed
 
 The task scripts are embedded into the compiled binary with `embed.FS`. For each
@@ -349,8 +436,8 @@ embedded task, the runner starts:
 mongosh --nodb --quiet --norc
 ```
 
-The runner writes a JSON-encoded bootstrap defining `SOURCE_URI`, `DEST_URI`, and
-`WARN_THRESHOLD`, followed by the embedded task source, to `mongosh` over stdin. No
+The runner writes a JSON-encoded bootstrap defining `SOURCE_URI`, `DEST_URI`,
+`WARN_THRESHOLD`, and `INDEX_COMPARISON_MODE`, followed by the embedded task source, to `mongosh` over stdin. No
 external task directory or URI-bearing path is used at runtime, and no URI-bearing
 environment variable is passed to the child.
 Each task should print exactly one JSON object on stdout. The runner extracts the
