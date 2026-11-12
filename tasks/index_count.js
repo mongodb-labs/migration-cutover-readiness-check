@@ -1,5 +1,5 @@
 // Compare destination against source index catalogs.
-// Injected by Go runner: SOURCE_URI, DEST_URI
+// Injected by Go runner: SOURCE_URI, DEST_URI, INDEX_COMPARISON_MODE
 // Optional (set at top if you want different behavior):
 //   var VERBOSITY = "impacted"; // "summary" | "impacted" | "full"
 //   var MAX_NS_SUMMARY = 10;
@@ -8,6 +8,12 @@
 
 (function () {
   "use strict";
+
+  const comparisonMode = typeof INDEX_COMPARISON_MODE === "undefined" ? "mongosync-precommit" : INDEX_COMPARISON_MODE;
+  if (comparisonMode !== "strict" && comparisonMode !== "mongosync-precommit") {
+    print(JSON.stringify({ task: "index_count_compare", status: "ERROR", message: "Invalid index comparison mode: " + comparisonMode }));
+    return;
+  }
 
   // Defaults if not provided
   if (typeof VERBOSITY === "undefined") var VERBOSITY = "summary"; // leave as "summary" if you want lean JSON
@@ -77,12 +83,64 @@
     return stableStringify({ key: keyPairs, opts });
   }
 
+  function mongosyncDifferences(sourceIndex, destinationIndex) {
+    const normalized = { ...destinationIndex };
+    const differences = [];
+    for (const option of ["unique", "hidden"]) {
+      if (sourceIndex[option] === true && (destinationIndex[option] === undefined || destinationIndex[option] === false)) {
+        normalized[option] = true;
+        differences.push({ option, source: true, destination: false });
+      }
+    }
+    if (typeof sourceIndex.expireAfterSeconds === "number" && Number.isFinite(sourceIndex.expireAfterSeconds) &&
+        sourceIndex.expireAfterSeconds >= 0 && sourceIndex.expireAfterSeconds !== 2147483647 &&
+        destinationIndex.expireAfterSeconds === 2147483647) {
+      normalized.expireAfterSeconds = sourceIndex.expireAfterSeconds;
+      differences.push({ option: "expireAfterSeconds", source: sourceIndex.expireAfterSeconds, destination: 2147483647 });
+    }
+    return differences.length > 0 && indexSignature(sourceIndex) === indexSignature(normalized) ? differences : null;
+  }
+
+  function compareIndexes(sourceIndexes, destinationIndexes) {
+    const remaining = destinationIndexes.slice();
+    const unmatchedSource = sourceIndexes.filter(sourceIndex => {
+      const signature = indexSignature(sourceIndex);
+      const position = remaining.findIndex(destinationIndex => indexSignature(destinationIndex) === signature);
+      if (position === -1) return true;
+      remaining.splice(position, 1);
+      return false;
+    });
+    const missing = [];
+    const expected = [];
+    for (const sourceIndex of unmatchedSource) {
+      const position = comparisonMode === "mongosync-precommit"
+        ? remaining.findIndex(destinationIndex => mongosyncDifferences(sourceIndex, destinationIndex) !== null)
+        : -1;
+      if (position === -1) {
+        missing.push(sourceIndex.name || "<noname>");
+        continue;
+      }
+      const destinationIndex = remaining.splice(position, 1)[0];
+      expected.push({
+        sourceIndex: sourceIndex.name || "<noname>",
+        destinationIndex: destinationIndex.name || "<noname>",
+        differences: mongosyncDifferences(sourceIndex, destinationIndex)
+      });
+    }
+    return { missing, extra: remaining.map(index => index.name || "<noname>"), expected };
+  }
+
   // Returns a catalog plus non-fatal collection/db errors.
   function collectIndexCatalog(conn) {
     const catalog = {};
     const errors = [];
+    const excludedDatabases = [];
     const dbNames = listDbNames(conn);
     dbNames.forEach(dbName => {
+      if (dbName === "__mdb_internal_mongosync" || dbName.startsWith("__mdb_internal_mongosync_verifier")) {
+        excludedDatabases.push(dbName);
+        return;
+      }
       const db = conn.getDB(dbName);
       let colls = [];
       try {
@@ -97,25 +155,18 @@
         try {
           specs = db.getCollection(cn).getIndexes();
         } catch (e) {
-          catalog[ns] = { count: 0, bySig: {}, names: [], hadError: true, error: e.message || String(e) };
+          catalog[ns] = { count: 0, indexes: [], names: [], hadError: true, error: e.message || String(e) };
           errors.push({ scope: "collection", namespace: ns, error: e.message || String(e) });
           return;
         }
-        const bySig = {};
-        const names = [];
-        specs.forEach(idx => {
-          const sig = indexSignature(idx);
-          bySig[sig] = idx.name || "<noname>";
-          names.push(idx.name || "<noname>");
-        });
-        catalog[ns] = { count: specs.length, bySig, names };
+        catalog[ns] = { count: specs.length, indexes: specs, names: specs.map(index => index.name || "<noname>") };
       });
     });
-    return { catalog, errors };
+    return { catalog, errors, excludedDatabases };
   }
 
   function isImpacted(rec) {
-    return rec.countsDiffer || rec.hadError || ((rec.missingOnDestination || []).length > 0);
+    return rec.countsDiffer || rec.hadError || ((rec.missingOnDestination || []).length > 0) || ((rec.extraOnDestination || []).length > 0);
   }
 
   const sourceConn = safeConnect(SOURCE_URI);
@@ -145,25 +196,25 @@
     let impacted = 0, onlyOnSource = 0, onlyOnDestination = 0, totalSourceIndexes = 0, totalDestinationIndexes = 0, totalMissing = 0, totalExtra = 0, namespacesWithErrors = 0;
 
     const perNsAll = {};
+    const expectedDifferences = [];
     namespaces.forEach(ns => {
-      const s = src[ns] || { count: 0, bySig: {}, names: [] };
-      const d = dst[ns] || { count: 0, bySig: {}, names: [] };
+      const s = src[ns] || { count: 0, indexes: [], names: [] };
+      const d = dst[ns] || { count: 0, indexes: [], names: [] };
 
       const existsOnSource = Object.prototype.hasOwnProperty.call(src, ns);
       const existsOnDest   = Object.prototype.hasOwnProperty.call(dst, ns);
       totalSourceIndexes += s.count;
       totalDestinationIndexes += d.count;
 
-      const missingOnDest = [];
-      for (const sig in s.bySig) if (!Object.prototype.hasOwnProperty.call(d.bySig, sig)) missingOnDest.push(s.bySig[sig]);
-
-      const extraOnDest = [];
-      for (const sig in d.bySig) if (!Object.prototype.hasOwnProperty.call(s.bySig, sig)) extraOnDest.push(d.bySig[sig]);
+      const comparison = compareIndexes(s.indexes, d.indexes);
+      const missingOnDest = comparison.missing;
+      const extraOnDest = comparison.extra;
+      for (const expected of comparison.expected) expectedDifferences.push({ namespace: ns, ...expected });
 
       const countsDiffer = s.count !== d.count;
       const hadError = !!(s.hadError || d.hadError);
 
-      if (countsDiffer || missingOnDest.length > 0 || hadError) impacted++;
+      if (countsDiffer || missingOnDest.length > 0 || extraOnDest.length > 0 || hadError) impacted++;
       if (existsOnSource && !existsOnDest) onlyOnSource++;
       if (!existsOnSource && existsOnDest) onlyOnDestination++;
       totalMissing += missingOnDest.length;
@@ -239,12 +290,22 @@
     } else if (hasCatalogErrors) {
       message = `Catalog read issues found while checking indexes. Source indexes read: ${totalSourceIndexes}; destination indexes read: ${totalDestinationIndexes}. See data.errors.`;
     }
+    if (comparisonMode === "mongosync-precommit") {
+      if (status === "OK") message = "Application index definitions match pre-cutover expectations.";
+      message += ` ${expectedDifferences.length} expected temporary index difference(s) recorded in data.expectedDifferences. Recheck with --strict after cutover.`;
+    }
 
     const out = {
       task: "index_count_compare",
       status,
       message,
       data: {
+        comparisonMode,
+        expectedDifferences,
+        excludedDatabases: {
+          source: srcResult.excludedDatabases,
+          destination: dstResult.excludedDatabases
+        },
         summary: {
           namespacesChecked: namespaces.length,
           impactedNamespaces: impacted,
@@ -254,6 +315,7 @@
           totalDestinationIndexes,
           totalMissingIndexes: totalMissing,
           totalExtraIndexesOnDestination: totalExtra,
+          expectedMongosyncDifferences: expectedDifferences.length,
           namespacesWithErrors,
           verbosity: VERBOSITY,
           maxNsInSummary: MAX_NS_SUMMARY,
