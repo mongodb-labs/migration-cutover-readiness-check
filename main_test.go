@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,14 +36,32 @@ func TestReadURIFileRequiresOwnerOnlyPermissions(t *testing.T) {
 }
 
 func TestEmbeddedTasksAreAvailable(t *testing.T) {
+	sourcePaths, err := filepath.Glob("tasks/*.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sourcePaths) == 0 {
+		t.Fatal("no task scripts found in tasks/")
+	}
 	tasks, err := readEmbeddedTasks()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tasks) != 6 {
-		t.Fatalf("embedded task count = %d, want 6", len(tasks))
+	if len(tasks) != len(sourcePaths) {
+		t.Fatalf("embedded task count = %d, want %d", len(tasks), len(sourcePaths))
 	}
-	for _, task := range tasks {
+	for taskIndex, task := range tasks {
+		expectedPath := filepath.ToSlash(sourcePaths[taskIndex])
+		if task.path != expectedPath {
+			t.Errorf("embedded task path = %q, want %q", task.path, expectedPath)
+		}
+		sourceBody, err := os.ReadFile(sourcePaths[taskIndex])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(task.body, sourceBody) {
+			t.Errorf("embedded task %s does not match source %s", task.path, expectedPath)
+		}
 		if len(task.body) == 0 {
 			t.Errorf("embedded task %s has empty source", task.path)
 		}
