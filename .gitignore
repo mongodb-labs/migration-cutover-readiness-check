@@ -6,6 +6,7 @@
 # Go
 /precutover
 /mf-pre-application-cutover
+/dist/
 *.exe
 *.exe~
 *.dll

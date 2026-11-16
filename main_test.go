@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -82,6 +86,17 @@ func TestIndexCountComparison(t *testing.T) {
 	output, err := exec.Command(nodePath, "--test", "testdata/index_count.test.js").CombinedOutput()
 	if err != nil {
 		t.Fatalf("index comparison regression tests failed: %v\n%s", err, output)
+	}
+}
+
+func TestChunkDistributionComparison(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required for shard balance regression tests")
+	}
+	output, err := exec.Command(nodePath, "--test", "testdata/chunk_distribution.test.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("shard balance regression tests failed: %v\n%s", err, output)
 	}
 }
 
@@ -164,6 +179,36 @@ func TestTaskProgressRefreshesWhileTaskIsRunning(t *testing.T) {
 	}
 }
 
+func TestResultsExitCode(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		statuses []string
+		want     int
+	}{
+		{"passed", []string{"OK", "OK"}, 0},
+		{"warning", []string{"OK", "WARN"}, 3},
+		{"error", []string{"OK", "ERROR"}, 1},
+		{"error-before-warning", []string{"ERROR", "WARN"}, 1},
+		{"error-after-warning", []string{"WARN", "ERROR"}, 1},
+		{"unknown-status", []string{"OK", "UNKNOWN"}, 1},
+		{"missing-status", []string{""}, 1},
+		{"lowercase", []string{"ok", "warn"}, 3},
+		{"skipped-and-passed", []string{"SKIP", "OK"}, 0},
+		{"all-skipped", []string{"SKIP"}, 3},
+		{"empty", nil, 3},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var results []TaskResult
+			for _, taskStatus := range testCase.statuses {
+				results = append(results, TaskResult{Status: taskStatus})
+			}
+			if got := resultsExitCode(filterOutSkip(results)); got != testCase.want {
+				t.Fatalf("exit code = %d, want %d", got, testCase.want)
+			}
+		})
+	}
+}
+
 func TestCLIProgress(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test helper uses a POSIX shell")
@@ -180,7 +225,12 @@ case "$input" in
   *"var INDEX_COMPARISON_MODE=\"$EXPECTED_INDEX_MODE\";"*) ;;
   *) printf '%s\n' 'Unexpected comparison mode' >&2; exit 1 ;;
 esac
-printf '%s\n' '{"task":"fake","status":"OK","message":"completed"}'
+if [ -n "${FAKE_RESULT-}" ]; then
+	printf '%s\n' "$FAKE_RESULT"
+else
+	printf '{"task":"fake","status":"%s","message":"completed"}\n' "${FAKE_STATUS-OK}"
+fi
+exit "${FAKE_EXIT_CODE:-0}"
 `
 	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
 		t.Fatal(err)
@@ -213,12 +263,15 @@ printf '%s\n' '{"task":"fake","status":"OK","message":"completed"}'
 			if err != nil {
 				t.Fatalf("run CLI: %v\n%s", err, stderr.String())
 			}
-			if strings.Contains(string(stdout), "RUNNING") || strings.Contains(string(stdout), "[1/") {
-				t.Fatalf("progress leaked to stdout: %s", stdout)
+			if len(stdout) != 0 {
+				t.Fatalf("stdout must be empty when --out is supplied: %s", stdout)
+			}
+			if !strings.Contains(stderr.String(), "applicable checks passed") {
+				t.Fatalf("missing verdict on stderr: %q", stderr.String())
 			}
 			if noProgress {
-				if stderr.Len() != 0 {
-					t.Fatalf("--no-progress wrote to stderr: %q", stderr.String())
+				if strings.Contains(stderr.String(), "RUNNING") || strings.Contains(stderr.String(), "[1/") {
+					t.Fatalf("--no-progress printed task progress: %q", stderr.String())
 				}
 			} else {
 				if !strings.Contains(stderr.String(), fmt.Sprintf("[1/%d] RUNNING", len(tasks))) ||
@@ -247,12 +300,170 @@ printf '%s\n' '{"task":"fake","status":"OK","message":"completed"}'
 			}
 		})
 	}
+	for _, testCase := range []struct {
+		name       string
+		status     string
+		childExit  string
+		wantExit   int
+		wantStatus string
+	}{
+		{"passed", "OK", "0", 0, "OK"},
+		{"warnings", "WARN", "0", 3, "WARN"},
+		{"errors", "ERROR", "0", 1, "ERROR"},
+		{"all-skipped", "SKIP", "0", 3, ""},
+		{"child-failure", "OK", "7", 1, "ERROR"},
+		{"unknown-status", "UNKNOWN", "0", 1, "ERROR"},
+		{"missing-status", "", "0", 1, "ERROR"},
+		{"normalized-status", " warn ", "0", 3, "WARN"},
+	} {
+		t.Run("verdict/"+testCase.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			reportPath := filepath.Join(runDir, "report.json")
+			csvPath := filepath.Join(runDir, "summary.csv")
+			command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--out", reportPath, "--csv-out", csvPath, "--no-progress")
+			command.Dir = runDir
+			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_STATUS="+testCase.status, "FAKE_EXIT_CODE="+testCase.childExit)
+			output, err := command.CombinedOutput()
+			if err != nil {
+				if _, ok := err.(*exec.ExitError); !ok {
+					t.Fatalf("execute CLI: %v", err)
+				}
+			}
+			if got := command.ProcessState.ExitCode(); got != testCase.wantExit {
+				t.Fatalf("exit code = %d, want %d\n%s", got, testCase.wantExit, output)
+			}
+			data, err := os.ReadFile(reportPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report JSONReport
+			if err := json.Unmarshal(data, &report); err != nil {
+				t.Fatal(err)
+			}
+			wantCount := len(tasks)
+			if testCase.status == "SKIP" {
+				wantCount = 0
+				if !strings.Contains(string(output), "readiness could not be determined") || strings.Contains(string(output), "checks passed") {
+					t.Fatalf("misleading skipped verdict: %s", output)
+				}
+			}
+			if len(report.Results) != wantCount {
+				t.Fatalf("report has %d results, want %d", len(report.Results), wantCount)
+			}
+			for _, result := range report.Results {
+				if result.Status != testCase.wantStatus {
+					t.Fatalf("task status = %q, want %q", result.Status, testCase.wantStatus)
+				}
+				if testCase.name == "unknown-status" && strings.Contains(result.Message, testCase.status) {
+					t.Fatal("invalid-status diagnostic must not echo the untrusted status value")
+				}
+			}
+			if data, err := os.ReadFile(csvPath); err != nil || !bytes.HasPrefix(data, []byte("task,status,message")) {
+				t.Fatalf("CSV report was not written: %v", err)
+			}
+			if data, err := os.ReadFile(filepath.Join(runDir, "precutover.log")); err != nil || !bytes.Contains(data, []byte("done")) {
+				t.Fatalf("completion was not logged: %v", err)
+			}
+		})
+	}
+	for _, variant := range []string{"summary", "per-namespace", "quick-summary"} {
+		t.Run("csv-failure/"+variant, func(t *testing.T) {
+			runDir := t.TempDir()
+			reportPath := filepath.Join(runDir, "report.json")
+			args := []string{"--mongosh-path", helperPath, "--out", reportPath, "--no-progress"}
+			blockedPath := filepath.Join(runDir, "index_details.csv")
+			expectedLog := "write index details csv failed"
+			result := TaskResult{Task: "fake", Status: "OK", Message: "completed"}
+			if variant == "summary" {
+				blockedPath = filepath.Join(runDir, "summary.csv")
+				args = append(args, "--csv-out", blockedPath)
+				expectedLog = "write summary csv failed"
+			} else {
+				data := map[string]any{"summary": map[string]any{"totalMissingIndexes": 1}}
+				if variant == "per-namespace" {
+					data["perNamespace"] = map[string]any{"application.orders": map[string]any{"missingOnDestination": []any{"missing_index"}}}
+				} else {
+					data["quickSummary"] = []any{map[string]any{"ns": "application.orders", "missingCount": 1, "missingSample": []any{"missing_index"}}}
+				}
+				result = TaskResult{Task: "index_count_compare", Status: "WARN", Message: "index mismatch", Data: data}
+			}
+			if err := os.Mkdir(blockedPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			command := exec.Command(binaryPath, args...)
+			command.Dir = runDir
+			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_RESULT="+string(payload), "FAKE_EXIT_CODE=0")
+			output, err := command.CombinedOutput()
+			if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 1 {
+				t.Fatalf("CSV failure did not exit 1: %v\n%s", err, output)
+			}
+			if strings.Contains(string(output), "checks passed") || !strings.Contains(string(output), filepath.Base(blockedPath)) {
+				t.Fatalf("CSV failure was not reported clearly: %s", output)
+			}
+			if data, err := os.ReadFile(reportPath); err != nil || !json.Valid(data) {
+				t.Fatalf("JSON report should precede the CSV failure: %v", err)
+			}
+			logOutput, err := os.ReadFile(filepath.Join(runDir, "precutover.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(logOutput, []byte(expectedLog)) || bytes.Contains(logOutput, []byte("printed terminal verdict")) ||
+				bytes.Contains(logOutput, []byte("wrote summary csv")) || bytes.Contains(logOutput, []byte("wrote index details csv")) {
+				t.Fatalf("CSV failure was logged as success: %s", logOutput)
+			}
+		})
+	}
+	for _, taskStatus := range []string{"OK", "WARN", "ERROR", "SKIP"} {
+		t.Run("json-stdout/"+taskStatus, func(t *testing.T) {
+			command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--no-progress")
+			command.Dir = t.TempDir()
+			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_STATUS="+taskStatus, "FAKE_EXIT_CODE=0")
+			var stderr bytes.Buffer
+			command.Stderr = &stderr
+			stdout, err := command.Output()
+			if err != nil {
+				if _, ok := err.(*exec.ExitError); !ok {
+					t.Fatalf("execute CLI: %v", err)
+				}
+			}
+			var report JSONReport
+			if err := json.Unmarshal(stdout, &report); err != nil {
+				t.Fatalf("stdout is not a standalone JSON report: %v\n%s", err, stdout)
+			}
+			wantCount := len(tasks)
+			if taskStatus == "SKIP" {
+				wantCount = 0
+			}
+			if len(report.Results) != wantCount || report.PreCutoverVersion != appVersion {
+				t.Fatalf("unexpected report: %+v", report)
+			}
+			if got, want := command.ProcessState.ExitCode(), resultsExitCode(report.Results); got != want {
+				t.Fatalf("exit code = %d, want %d", got, want)
+			}
+			if !strings.Contains(stderr.String(), "JSON") {
+				t.Fatalf("human summary missing from stderr: %q", stderr.String())
+			}
+		})
+	}
 	help, err := exec.Command(binaryPath, "--help").CombinedOutput()
 	if err != nil || !strings.Contains(string(help), "-strict") || strings.Contains(string(help), "-index-mode") {
 		t.Fatalf("unexpected CLI help: %v\n%s", err, help)
 	}
-	for _, args := range [][]string{{"--strict=invalid"}, {"--index-mode", "strict"}} {
-		output, err := exec.Command(binaryPath, args...).CombinedOutput()
+	for _, args := range [][]string{
+		{"--strict=invalid"}, {"--index-mode", "strict"},
+		{"--warn-threshold", "NaN"}, {"--warn-threshold", "Inf"},
+		{"--warn-threshold", "-Inf"}, {"--warn-threshold", "0"},
+		{"--warn-threshold", "1"}, {"--exec-timeout", "-1s"},
+		{"unexpected", "--strict"}, {"--strict", "unexpected"},
+	} {
+		command := exec.Command(binaryPath, append([]string{"--mongosh-path", helperPath}, args...)...)
+		command.Dir = tempDir
+		command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit")
+		output, err := command.CombinedOutput()
 		if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 2 {
 			t.Fatalf("invalid flags %v were not rejected: %v\n%s", args, err, output)
 		}
@@ -293,6 +504,129 @@ func TestResolveURIRejectsMultipleSources(t *testing.T) {
 
 	if _, _, err := resolveURI(path, sourceURIEnv); err == nil {
 		t.Fatal("expected conflicting URI sources to be rejected")
+	}
+}
+
+type csvTestOutput struct {
+	buffer     bytes.Buffer
+	writeErr   error
+	closeErr   error
+	shortWrite bool
+	writeCalls int
+	closeCalls int
+}
+
+func (output *csvTestOutput) Write(data []byte) (int, error) {
+	output.writeCalls++
+	if output.closeCalls != 0 {
+		return 0, os.ErrClosed
+	}
+	if output.writeErr != nil {
+		return 0, output.writeErr
+	}
+	if output.shortWrite {
+		return 0, nil
+	}
+	return output.buffer.Write(data)
+}
+
+func (output *csvTestOutput) Close() error {
+	output.closeCalls++
+	return output.closeErr
+}
+
+func TestFinishCSVPropagatesErrors(t *testing.T) {
+	writeFailure := errors.New("CSV write failed")
+	closeFailure := errors.New("CSV close failed")
+	rowFailure := errors.New("CSV row rejected")
+	for _, testCase := range []struct {
+		name       string
+		size       int
+		writeErr   error
+		closeErr   error
+		rowErr     error
+		shortWrite bool
+	}{
+		{name: "success", size: 16},
+		{name: "buffered-write", size: 16, writeErr: writeFailure},
+		{name: "immediate-write", size: 8192, writeErr: writeFailure},
+		{name: "short-write", size: 16, shortWrite: true},
+		{name: "close", size: 16, closeErr: closeFailure},
+		{name: "write-and-close", size: 8192, writeErr: writeFailure, closeErr: closeFailure},
+		{name: "row-and-close", size: 16, rowErr: rowFailure, closeErr: closeFailure},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			output := &csvTestOutput{writeErr: testCase.writeErr, closeErr: testCase.closeErr, shortWrite: testCase.shortWrite}
+			writer := csv.NewWriter(output)
+			value := strings.Repeat("value", testCase.size)
+			writeErr := writer.Write([]string{value})
+			if testCase.size < 4096 && (writeErr != nil || output.writeCalls != 0) {
+				t.Fatal("small row must stay buffered until finalization")
+			}
+			if testCase.rowErr != nil {
+				writeErr = testCase.rowErr
+			}
+			err := finishCSV(writer, output, writeErr)
+			if output.closeCalls != 1 || output.writeCalls == 0 {
+				t.Fatalf("output was not flushed before closing exactly once: writes=%d closes=%d", output.writeCalls, output.closeCalls)
+			}
+			for _, expected := range []error{testCase.writeErr, testCase.closeErr, testCase.rowErr} {
+				if expected != nil && !errors.Is(err, expected) {
+					t.Errorf("returned error %v does not include %v", err, expected)
+				}
+			}
+			if testCase.shortWrite && !errors.Is(err, io.ErrShortWrite) {
+				t.Fatalf("short write was not reported: %v", err)
+			}
+			if testCase.name == "success" {
+				if err != nil || output.buffer.String() != value+"\n" {
+					t.Fatalf("successful CSV was not fully written: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCSVWritersPreserveRecords(t *testing.T) {
+	const sample = `field,"quoted"`
+	indexHeader := []string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"}
+	indexRows := [][]string{indexHeader, {"application.orders", "2", "1", "1", sample, "0", "0", "", "0"}}
+	for _, testCase := range []struct {
+		name  string
+		write func(string) error
+		want  [][]string
+	}{
+		{"summary", func(path string) error {
+			return writeSummaryCSV(path, []TaskResult{{Task: "task", Status: "WARN", Message: sample + "\nnext line"}})
+		}, [][]string{{"task", "status", "message"}, {"task", "WARN", sample + " next line"}}},
+		{"per-namespace", func(path string) error {
+			return writeIndexDetailsFromPerNamespace(path, map[string]any{
+				"application.orders": map[string]any{"sourceCount": 2, "destinationCount": 1, "missingOnDestination": []any{sample}},
+			})
+		}, indexRows},
+		{"quick-summary", func(path string) error {
+			return writeIndexDetailsFromQuickSummary(path, []any{
+				map[string]any{"ns": "application.orders", "sourceCount": 2, "destinationCount": 1, "missingCount": 1, "missingSample": []any{sample}},
+			})
+		}, indexRows},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "report.csv")
+			if err := testCase.write(path); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := csv.NewReader(bytes.NewReader(data)).ReadAll()
+			if err != nil || !reflect.DeepEqual(rows, testCase.want) {
+				t.Fatalf("CSV records = %#v, want %#v; error: %v", rows, testCase.want, err)
+			}
+			if err := testCase.write(t.TempDir()); err == nil {
+				t.Fatal("writing CSV to a directory must fail")
+			}
+		})
 	}
 }
 
@@ -354,6 +688,84 @@ func TestSanitizeURIFallbackRedactsUserInfoWhenQueryMalformed(t *testing.T) {
 	}
 	if got != "******example/admin?REDACTED_QUERY" {
 		t.Fatalf("unexpected fallback sanitization result: %s", got)
+	}
+}
+
+func TestRunScriptRedactsOutputBeforeTruncation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test helper uses a POSIX shell")
+	}
+
+	helperPath := filepath.Join(t.TempDir(), "fake-mongosh")
+	helper := `#!/bin/sh
+/bin/cat > /dev/null
+printf '%s\n' "$FAKE_STDERR" >&2
+case "$FAKE_MODE" in
+  timeout) while :; do :; done ;;
+  failed) exit 7 ;;
+  empty) exit 0 ;;
+  malformed) printf '%s\n' '{"task":"fake_task","status":}' ;;
+	non-json) printf '%s\n' "$FAKE_STDOUT" ;;
+esac
+`
+	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const secretFragment = "SYNTHETIC_SECRET_"
+	secret := strings.Repeat(secretFragment, 50)
+	for _, credential := range []struct {
+		name     string
+		uri      string
+		redacted string
+	}{
+		{"password", "mongodb://user:" + secret + "@example.invalid/admin", "***:***@"},
+		{"session-token", "mongodb+srv://example.invalid/admin?authMechanismProperties=AWS_SESSION_TOKEN%3A" + secret, "AWS_SESSION_TOKEN%3A%2A%2A%2A"},
+	} {
+		for _, failure := range []struct {
+			mode    string
+			message string
+		}{
+			{"failed", "mongosh process failed"},
+			{"empty", "mongosh produced no output"},
+			{"malformed", "Failed to parse script JSON output"},
+			{"non-json", "Script did not return JSON"},
+			{"timeout", "Script timed out"},
+		} {
+			t.Run(credential.name+"/"+failure.mode, func(t *testing.T) {
+				t.Setenv("FAKE_STDERR", strings.Repeat("diagnostic context ", 40)+credential.uri+"\nconnection failed")
+				t.Setenv("FAKE_STDOUT", "connection failed: "+credential.uri)
+				t.Setenv("FAKE_MODE", failure.mode)
+				logPath := filepath.Join(t.TempDir(), "test.log")
+				logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				logger := &TextLogger{f: logFile, Path: logPath}
+				defer logger.Close()
+				timeout := 5 * time.Second
+				if failure.mode == "timeout" {
+					timeout = time.Second
+				}
+				result := runScriptBody(logger, helperPath, "task.js", "", "", 0.25, timeout, nil, "strict")
+				if result.Status != "ERROR" || !strings.HasPrefix(result.Message, failure.message) {
+					t.Fatalf("unexpected result: %s: %s", result.Status, result.Message)
+				}
+				logOutput, err := os.ReadFile(logPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(result.Message, secretFragment) || strings.Contains(result.Raw, secretFragment) || strings.Contains(string(logOutput), secretFragment) {
+					t.Fatal("credential fragment survived output sanitization")
+				}
+				_, stderrTail, found := strings.Cut(result.Message, "stderr: ")
+				if !found || !strings.HasPrefix(stderrTail, "...") || len(stderrTail) > 403 {
+					t.Fatalf("stderr tail was not bounded: %q", stderrTail)
+				}
+				if !strings.Contains(stderrTail, credential.redacted) || !strings.HasSuffix(stderrTail, "connection failed") {
+					t.Fatalf("stderr tail lost redaction markers or diagnostic context: %q", stderrTail)
+				}
+			})
+		}
 	}
 }
 

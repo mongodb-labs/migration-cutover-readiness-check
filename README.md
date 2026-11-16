@@ -47,7 +47,8 @@ mv precutover-darwin-arm64 precutover
 
 ### Option 2 — Build from source
 
-You need Go 1.25+ installed. See the [For Contributors](#for-contributors) section below.
+Builds require Go 1.26.11 or later; use a currently patched, supported Go release.
+See the [For Contributors](#for-contributors) section below.
 
 ---
 
@@ -83,11 +84,12 @@ owner-only permissions (`0600` or stricter). Raw connection strings are delibera
 not accepted as command-line arguments because process arguments can be visible to
 other users through `ps` or `/proc/<pid>/cmdline`.
 
-The tool writes activity logs to `precutover.log`, shows live task progress on
-stderr, and prints a final verdict to your terminal:
+The tool writes activity logs to `precutover.log`. The logging notice, live task
+progress, and final verdict go to stderr. Stdout contains only the JSON report
+when `--out` is omitted, and is empty when `--out` is supplied:
 
 ```
- All 5 checks passed. You’re good to cut over.
+ All 5 applicable checks passed. Confirm migration completion before cutover.
    JSON: (printed to stdout)
 ```
 
@@ -125,11 +127,32 @@ For a full run that also writes a JSON report and a customer-friendly summary CS
 | `--dest-uri-file` | If `PRECUTOVER_DEST_URI` is unset | empty | Read the destination URI from an owner-only file. |
 | `--warn-threshold` | No | `0.25` | Tolerance for ratio/imbalance checks. Must be in `(0,1)`. |
 | `--strict` | No | `false` | Disable the default pre-cutover index allowances and require exact index attributes. Use after cutover to verify restored attributes. |
-| `--no-progress` | No | `false` | Disable live task progress on stderr. |
+| `--no-progress` | No | `false` | Disable live task progress; the final verdict and logging notice still go to stderr. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
 | `--out` | No | stdout | File path for the aggregate JSON report. |
 | `--mongosh-path` | No | `mongosh` on `PATH` | Explicit path or executable name for `mongosh`. Useful when multiple versions are installed. |
 | `--csv-out` | No | empty | File path for the summary CSV. |
+
+### Exit Codes
+
+Version 0.8.0 changes the CLI contract for automation: warnings and failed checks
+no longer exit successfully, and human-readable output no longer shares stdout
+with JSON. Positional arguments and non-finite warning thresholds are rejected.
+
+| Code | Meaning |
+| --- | --- |
+| `0` | At least one applicable check ran and all applicable checks passed. `--help` also exits `0`. |
+| `1` | A check or subprocess failed, a task returned an invalid status, or a runner/output operation failed. |
+| `2` | Invalid flags, arguments, URI inputs, thresholds, or timeout settings. |
+| `3` | One or more checks warned, or no applicable checks completed. |
+
+Errors take precedence over warnings. Skipped checks do not count as passed
+checks. JSON and requested CSV reports are written before returning a check-based
+exit code; runner or output failures can prevent report completion. An exit code
+of `0` is not authorization to redirect application traffic.
+
+To preserve the runner's exit code while inspecting JSON, redirect to a file and
+inspect it afterward, or use `set -o pipefail` when piping into tools such as `jq`.
 
 ### Supplying Connection Strings Securely
 
@@ -230,6 +253,16 @@ Checks how data is distributed across shards on the destination, **version-aware
 - On **5.0+** clusters, `config.chunks` is matched by `uuid`; on pre-5.0, by `ns`.
 - Includes side-by-side source counts (and source data size when source is 6.0+) for context. The verdict is always destination-only.
 - Returns `SKIP` if the destination isn't a `mongos`.
+- Failed destination queries, an unavailable server version, an empty shard list, or missing/invalid per-shard sizes return `ERROR`. On MongoDB 6.0+, failed size measurements never fall back to a passing chunk-count verdict.
+- On older servers, too few chunks to assess balance returns `WARN`. Successfully finding no sharded collections remains `OK`.
+
+Per-namespace query failures are retained in `data.errors` as `{ns, command, message}`
+entries in every verbosity mode. The default `impacted` view also retains failed
+and insufficient assessments under `data.perNamespace`. `data.summary.namespacesChecked`
+counts attempted namespaces; `namespacesAssessed`, `failedNamespaces`, and
+`insufficientForAssessment` distinguish completed assessments, query/measurement
+failures, and insufficient legacy samples. Any failed namespace makes the task
+`ERROR`, even when other namespaces are balanced.
 
 ### `check_balancer.js` — Balancer state
 Reads `config.settings` for `{ _id: "balancer" }` on the destination. Returns `WARN` if the balancer is on — you almost always want it disabled during a cutover so migrations don't interfere. Returns `SKIP` if the destination isn't a `mongos`.
@@ -276,10 +309,10 @@ from the final report and verdict totals.
 
 ### Terminal Verdict
 
-After the run, the tool prints either an all-clear:
+After the run, the tool prints its verdict to stderr:
 
 ```
- All 5 checks passed. You’re good to cut over.
+ All 5 applicable checks passed. Confirm migration completion before cutover.
    JSON: precutover_report.json
    CSV : summary.csv
 ```
@@ -298,11 +331,12 @@ See details:
 
 ### Aggregate JSON
 
-Written to `--out` (or stdout). One object with a `results[]` array, one entry per non-skipped task:
+Written to `--out` (or stdout, without logging/progress/verdict text). One object
+with a `results[]` array, one entry per non-skipped task:
 
 ```json
 {
-  "preCutoverVersion": "0.7.0",
+  "preCutoverVersion": "0.8.0",
   "results": [
     {
       "task": "storage_size_compare",
@@ -344,6 +378,11 @@ namespace,sourceIndexCount,destinationIndexCount,missingOnDestinationCount,missi
 orders.events,5,3,2,userId_1_type_1_ts_-1 | ttl_ts_1_expireAfterSeconds_604800,0,0,,0
 users.profile,4,5,1,email_1_unique,0,2,legacy_email_1 | old_status_1,0
 ```
+
+If either CSV cannot be written, flushed, or closed, the runner exits `1` and
+reports the output failure instead of printing a completed verdict. The JSON
+report may already exist, but the failed CSV may be incomplete and should not be
+used; correct the output problem and rerun.
 
 ### Logs
 
@@ -396,20 +435,45 @@ precutover/
 
 ### Build from Source
 
-Requires Go 1.25+ (matching `go.mod`). From the repo root:
+Requires Go 1.26.11 or later (enforced by `go.mod`). With the default
+`GOTOOLCHAIN=auto`, an older Go installation can download the required toolchain.
+With `GOTOOLCHAIN=local`, install a sufficiently recent compiler yourself; an older
+compiler is rejected rather than producing a binary with its vulnerable standard
+library. Keep the compiler updated as new security patches are released.
+
+From the repo root:
 
 ```bash
-go build -o precutover
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o precutover
 ```
 
-To produce all four release binaries locally:
+`-trimpath` removes local build paths, `-mod=readonly` prevents implicit dependency
+changes, and `CGO_ENABLED=0` avoids requiring a platform C toolchain or shared C
+libraries. Git build metadata is retained for provenance. These flags do not
+replace tests or vulnerability scans.
+
+To produce all four release binaries with the verified Go 1.26.11 toolchain:
 
 ```bash
-GOOS=darwin  GOARCH=arm64 go build -o precutover-darwin-arm64
-GOOS=darwin  GOARCH=amd64 go build -o precutover-darwin-amd64
-GOOS=linux   GOARCH=amd64 go build -o precutover-linux-amd64
-GOOS=linux   GOARCH=arm64 go build -o precutover-linux-arm64
+GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=readonly -trimpath -o dist/precutover-darwin-arm64
+GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=readonly -trimpath -o dist/precutover-darwin-amd64
+GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -o dist/precutover-linux-amd64
+GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o dist/precutover-linux-arm64
 ```
+
+Release outputs in `dist/` are gitignored. Verify the compiler embedded in each
+artifact with `go version -m dist/precutover-darwin-arm64` (substitute the target).
+Before publishing, run both source and binary vulnerability scans:
+
+```bash
+go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -mode=binary dist/precutover-darwin-arm64
+```
+
+Repeat the binary scan for every artifact. A source scan alone can use a different
+Go toolchain and miss vulnerabilities in an older built executable. Update the
+pinned compiler and scanner as patched releases become available. Cross-building
+does not replace runtime testing on each supported platform.
 
 ### Tests
 
@@ -417,8 +481,8 @@ GOOS=linux   GOARCH=arm64 go build -o precutover-linux-arm64
 go test ./...
 ```
 
-Install Node.js 18+ to include the JavaScript index-comparison and stability-summary
-regression tests. The Go suite skips those tests when `node` is unavailable. To run them directly:
+Install Node.js 18+ to include the JavaScript index-comparison, shard-balance, and
+stability-summary regression tests. The Go suite skips those tests when `node` is unavailable. To run them directly:
 
 ```bash
 node --test testdata/*.test.js
@@ -426,6 +490,52 @@ node --test testdata/*.test.js
 
 These tests do not connect to MongoDB. Test fixtures live outside `tasks/` so they
 are not embedded as production checks.
+
+### CI and Releases
+
+The [CI workflow](.github/workflows/ci.yml) runs for pull requests, pushes to
+`main`, version tags matching `v*`, and manual dispatches:
+
+- Linux and macOS jobs install the Go version from `go.mod` and Node.js 24, verify
+  module checksums and Go formatting, run the JavaScript tests explicitly, and run
+  `go test -race -count=1 ./...` and `go vet ./...`. Node.js is mandatory in CI.
+- A separate job validates the workflow with actionlint and scans the source with
+  govulncheck. `GOTOOLCHAIN=local` keeps scans and builds on the selected compiler.
+- After those jobs pass, CI builds all four documented release targets, inspects
+  their compiler metadata, scans every binary, and uploads each passing artifact
+  with the project license for seven days.
+
+Actions are pinned to immutable commits. Jobs have read-only repository access
+except the tag-only draft-release job, which can create a release. Pull-request
+code does not receive release credentials. Keep the action pins, Go requirement,
+Node.js version, and pinned actionlint/govulncheck versions current.
+
+After the reviewed changes have passed CI on `main`, tag the intended commit with
+the version in `appVersion` in `main.go`. For example, for version `0.8.0`:
+
+```bash
+git tag v0.8.0
+git push origin v0.8.0
+```
+
+The tag runs the same checks and builds. Only if they pass does CI create a
+**draft** GitHub release containing the four binaries, `SHA256SUMS`, and generated
+release notes, plus the project `LICENSE` file. Review the notes and artifacts,
+then publish the draft manually.
+Ordinary pushes, pull requests, and manual workflow runs never create a release.
+An existing release is not overwritten; resolve it explicitly before rerunning a
+failed release-creation job.
+
+To verify a downloaded artifact on macOS, download `SHA256SUMS` beside it and run
+`shasum -a 256 precutover-darwin-arm64`, comparing the result with the matching
+entry in `SHA256SUMS`. Use the corresponding filename for other targets.
+
+After the first successful workflow run, repository administrators should require
+both `Test` matrix checks, `Security and Workflow Checks`, and all four `Build`
+matrix checks in the `main` branch ruleset. Workflow files alone do not enable
+branch protection. These checks use mocked MongoDB responses; cross-building and
+unit tests do not replace live-cluster validation or runtime testing on every
+supported architecture.
 
 ### How Tasks Are Executed
 
@@ -492,5 +602,14 @@ If your script is expected to be unusually slow on large clusters (e.g. catalog 
 
 ### Versioning Convention
 
+During the pre-1.0 series, incompatible CLI or output changes increment the minor
+version and are documented explicitly. For stable releases:
+
 - Minor version (`1.1.0`) — runner behavior changes in `main.go`.
 - Major version (`2.0.0`) — breaking CLI or output changes.
+
+## License
+
+This project is licensed under the [Apache License, Version 2.0](LICENSE)
+(SPDX identifier: `Apache-2.0`). Third-party dependencies retain their respective
+licenses and attribution requirements.

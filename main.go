@@ -6,10 +6,12 @@ import (
 	"embed"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -25,7 +27,7 @@ import (
 	"golang.org/x/term"
 )
 
-const appVersion = "0.7.0"
+const appVersion = "0.8.0"
 
 const (
 	sourceURIEnv = "PRECUTOVER_SOURCE_URI"
@@ -562,7 +564,7 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 	timedOut := ctx.Err() == context.DeadlineExceeded
 
 	rawOut := strings.TrimSpace(outBuf.String())
-	stderrTail := scrubURIs(tailString(errBuf.String(), 400))
+	stderrTail := tailString(scrubURIs(errBuf.String()), 400)
 
 	tr := TaskResult{ScriptFile: filepath.Base(scriptPath)}
 
@@ -617,7 +619,7 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 					Message: msg, ScriptFile: filepath.Base(scriptPath), Raw: payload}
 			}
 		} else {
-			snippet := rawOut
+			snippet := scrubURIs(rawOut)
 			if len(snippet) > 200 {
 				snippet = snippet[:200] + "..."
 			}
@@ -638,6 +640,17 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 		}
 		tr = TaskResult{Task: filepath.Base(scriptPath), Status: "ERROR",
 			Message: msg, ScriptFile: filepath.Base(scriptPath)}
+	}
+
+	tr.Status = strings.ToUpper(strings.TrimSpace(tr.Status))
+	switch tr.Status {
+	case "OK", "WARN", "ERROR", "SKIP":
+	default:
+		tr.Message = "Script returned an invalid or missing status; expected OK, WARN, ERROR, or SKIP."
+		tr.Status = "ERROR"
+	}
+	if tr.Task == "" {
+		tr.Task = filepath.Base(scriptPath)
 	}
 
 	// Scrub any embedded mongodb:// URIs (e.g. echoed back inside connection
@@ -665,17 +678,28 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 
 // ---------------- CSV writers -----------------------
 
-func writeSummaryCSV(path string, results []TaskResult) error {
+func finishCSV(writer *csv.Writer, output io.Closer, writeErr error) error {
+	writer.Flush()
+	if writeErr == nil {
+		writeErr = writer.Error()
+	}
+	return errors.Join(writeErr, output.Close())
+}
+
+func writeSummaryCSV(path string, results []TaskResult) (err error) {
 	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	w := csv.NewWriter(f)
-	defer w.Flush()
-	_ = w.Write([]string{"task", "status", "message"})
+	defer func() { err = finishCSV(w, f, err) }()
+	if err := w.Write([]string{"task", "status", "message"}); err != nil {
+		return err
+	}
 	for _, r := range results {
-		_ = w.Write([]string{r.Task, r.Status, strings.ReplaceAll(strings.TrimSpace(r.Message), "\n", " ")})
+		if err := w.Write([]string{r.Task, r.Status, strings.ReplaceAll(strings.TrimSpace(r.Message), "\n", " ")}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -705,15 +729,16 @@ func maybeWriteIndexDetailsCSV(path string, results []TaskResult) (bool, error) 
 	return false, nil
 }
 
-func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) error {
+func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) (err error) {
 	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	w := csv.NewWriter(f)
-	defer w.Flush()
-	_ = w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"})
+	defer func() { err = finishCSV(w, f, err) }()
+	if err := w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"}); err != nil {
+		return err
+	}
 	keys := make([]string, 0, len(perNs))
 	for k := range perNs {
 		keys = append(keys, k)
@@ -757,7 +782,7 @@ func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) error 
 		if extraCount > extraSampleEnd {
 			moreExtra = extraCount - extraSampleEnd
 		}
-		_ = w.Write([]string{
+		if err := w.Write([]string{
 			ns,
 			itoaInt(rec["sourceCount"]),
 			itoaInt(rec["destinationCount"]),
@@ -767,20 +792,23 @@ func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) error 
 			fmt.Sprintf("%d", extraCount),
 			extraSample,
 			fmt.Sprintf("%d", moreExtra),
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func writeIndexDetailsFromQuickSummary(path string, quick []any) error {
+func writeIndexDetailsFromQuickSummary(path string, quick []any) (err error) {
 	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	w := csv.NewWriter(f)
-	defer w.Flush()
-	_ = w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"})
+	defer func() { err = finishCSV(w, f, err) }()
+	if err := w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"}); err != nil {
+		return err
+	}
 	for _, row := range quick {
 		m, _ := row.(map[string]any)
 		ns, _ := m["ns"].(string)
@@ -806,7 +834,9 @@ func writeIndexDetailsFromQuickSummary(path string, quick []any) error {
 		}
 		missingSample := strings.Join(missingSampleVals, " | ")
 		extraSample := strings.Join(extraSampleVals, " | ")
-		_ = w.Write([]string{ns, itoaInt(m["sourceCount"]), itoaInt(m["destinationCount"]), missingCount, missingSample, moreMissing, extraCount, extraSample, moreExtra})
+		if err := w.Write([]string{ns, itoaInt(m["sourceCount"]), itoaInt(m["destinationCount"]), missingCount, missingSample, moreMissing, extraCount, extraSample, moreExtra}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -824,7 +854,24 @@ func filterOutSkip(results []TaskResult) []TaskResult {
 	return out
 }
 
-func printTerminalSummary(results []TaskResult, jsonPath, csvPath string, hasIndexDetails bool) {
+func resultsExitCode(results []TaskResult) int {
+	if len(results) == 0 {
+		return 3
+	}
+	exitCode := 0
+	for _, result := range results {
+		switch strings.ToUpper(result.Status) {
+		case "OK":
+		case "WARN":
+			exitCode = 3
+		default:
+			return 1
+		}
+	}
+	return exitCode
+}
+
+func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvPath string, hasIndexDetails bool) {
 	total := len(results)
 	var warnCnt, errCnt int
 	var notOK []TaskResult
@@ -852,29 +899,37 @@ func printTerminalSummary(results []TaskResult, jsonPath, csvPath string, hasInd
 	}
 
 	if warnCnt == 0 && errCnt == 0 {
-		fmt.Printf("\n All %d checks passed. You’re good to cut over.\n", total)
-		fmt.Printf("   JSON: %s\n", jsonHint)
+		if total == 0 {
+			fmt.Fprintln(writer, "\n No applicable checks completed; readiness could not be determined.")
+		} else {
+			fmt.Fprintf(writer, "\n All %d applicable checks passed. Confirm migration completion before cutover.\n", total)
+		}
+		fmt.Fprintf(writer, "   JSON: %s\n", jsonHint)
 		if csvPath != "" {
-			fmt.Printf("   CSV : %s\n", csvHint)
+			fmt.Fprintf(writer, "   CSV : %s\n", csvHint)
 		}
 		return
 	}
-	fmt.Printf("\n Attention: %d of %d checks need review (%d WARN, %d ERROR):\n", warnCnt+errCnt, total, warnCnt, errCnt)
+	fmt.Fprintf(writer, "\n Attention: %d of %d checks need review (%d WARN, %d ERROR):\n", warnCnt+errCnt, total, warnCnt, errCnt)
 	for _, r := range notOK {
-		fmt.Printf("   - %s — %s: %s\n", r.Task, strings.ToUpper(r.Status), strings.TrimSpace(r.Message))
+		fmt.Fprintf(writer, "   - %s — %s: %s\n", r.Task, strings.ToUpper(r.Status), strings.TrimSpace(r.Message))
 	}
-	fmt.Printf("\nSee details:\n   JSON report : %s\n", jsonHint)
+	fmt.Fprintf(writer, "\nSee details:\n   JSON report : %s\n", jsonHint)
 	if csvPath != "" {
-		fmt.Printf("   Summary CSV : %s\n", csvHint)
+		fmt.Fprintf(writer, "   Summary CSV : %s\n", csvHint)
 	}
 	if hasIndexDetails {
-		fmt.Printf("   Index CSV   : index_details.csv\n")
+		fmt.Fprintf(writer, "   Index CSV   : index_details.csv\n")
 	}
 }
 
 // ------------------------------ main ----------------
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use PRECUTOVER_SOURCE_URI)")
 	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use PRECUTOVER_DEST_URI)")
 	mongoshPathFlag := flag.String("mongosh-path", "mongosh", "Path or PATH name of the mongosh executable")
@@ -885,6 +940,10 @@ func main() {
 	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
 	execTimeout := flag.Duration("exec-timeout", 5*time.Minute, "Per-script execution timeout (e.g. 30s, 2m, 10m). 0 disables the timeout. When unset, per-script defaults apply for known catalog-heavy checks.")
 	flag.Parse()
+	if flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "ERROR unexpected positional arguments; use --help for usage")
+		return 2
+	}
 
 	indexMode := "mongosync-precommit"
 	if *strict {
@@ -894,16 +953,16 @@ func main() {
 	sourceURI, sourceURIMethod, err := resolveURI(*sourceURIFile, sourceURIEnv)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR resolving source URI: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 	destURI, destURIMethod, err := resolveURI(*destURIFile, destURIEnv)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR resolving destination URI: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 	if destURI == "" {
 		fmt.Fprintf(os.Stderr, "ERROR destination URI is required; use --dest-uri-file or %s\n", destURIEnv)
-		os.Exit(2)
+		return 2
 	}
 
 	// Detect whether the user passed --exec-timeout explicitly. If yes, the flag
@@ -916,23 +975,23 @@ func main() {
 		}
 	})
 
-	if *warnThreshold <= 0 || *warnThreshold >= 1 {
+	if math.IsNaN(*warnThreshold) || *warnThreshold <= 0 || *warnThreshold >= 1 {
 		fmt.Fprintf(os.Stderr, "ERROR --warn-threshold must be in (0,1); got %v\n", *warnThreshold)
-		os.Exit(2)
+		return 2
 	}
 	if *execTimeout < 0 {
 		fmt.Fprintf(os.Stderr, "ERROR --exec-timeout must be >= 0 (0 disables the timeout); got %v\n", *execTimeout)
-		os.Exit(2)
+		return 2
 	}
 
 	logger, err := newTextLogger()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR creating logger: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer logger.Close()
 
-	fmt.Printf("Logging to %s\n", logger.Path)
+	fmt.Fprintf(os.Stderr, "Logging to %s\n", logger.Path)
 	logger.Info("starting precutover", map[string]any{
 		"version": appVersion, "taskSource": "embedded", "warnThreshold": *warnThreshold, "indexMode": indexMode,
 		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "logFile": logger.Path,
@@ -943,14 +1002,14 @@ func main() {
 	if err != nil {
 		logger.Error("mongosh lookup failed", map[string]any{"requested": *mongoshPathFlag, "error": err.Error()})
 		fmt.Fprintf(os.Stderr, "mongosh executable not found: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	tasks, err := readEmbeddedTasks()
 	if err != nil {
 		logger.Error("embedded task loading failed", map[string]any{"error": err.Error()})
 		fmt.Fprintln(os.Stderr, err.Error())
-		os.Exit(1)
+		return 1
 	}
 	logger.Debug("loaded embedded scripts", map[string]any{"count": len(tasks)})
 
@@ -987,7 +1046,7 @@ func main() {
 	if err := writeJSON(*outFile, report); err != nil {
 		logger.Error("write json failed", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)"), "error": err.Error()})
 		fmt.Fprintln(os.Stderr, err.Error())
-		os.Exit(1)
+		return 1
 	}
 	logger.Info("wrote json", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)")})
 
@@ -995,7 +1054,7 @@ func main() {
 		if err := writeSummaryCSV(*csvOut, results); err != nil {
 			logger.Error("write summary csv failed", map[string]any{"path": *csvOut, "error": err.Error()})
 			fmt.Fprintln(os.Stderr, err.Error())
-			os.Exit(1)
+			return 1
 		}
 		logger.Info("wrote summary csv", map[string]any{"path": *csvOut})
 	}
@@ -1004,15 +1063,16 @@ func main() {
 	if wrote, err := maybeWriteIndexDetailsCSV("index_details.csv", results); err != nil {
 		logger.Error("write index details csv failed", map[string]any{"error": err.Error()})
 		fmt.Fprintln(os.Stderr, err.Error())
-		os.Exit(1)
+		return 1
 	} else if wrote {
 		wroteIndex = true
 		logger.Info("wrote index details csv", map[string]any{"path": "index_details.csv"})
 	}
 
-	printTerminalSummary(results, *outFile, *csvOut, wroteIndex)
+	printTerminalSummary(os.Stderr, results, *outFile, *csvOut, wroteIndex)
 	logger.Info("printed terminal verdict", nil)
 	logger.Info("done", nil)
+	return resultsExitCode(results)
 }
 
 func firstNonEmpty(a, b string) string {

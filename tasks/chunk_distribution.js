@@ -77,11 +77,11 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
   function serverVersion(conn) {
     try {
       const bi = conn.getDB("admin").runCommand({ buildInfo: 1 });
-      if (bi && bi.ok === 1 && bi.versionArray) {
-        return { major: bi.versionArray[0] || 0, minor: bi.versionArray[1] || 0, full: bi.version || "unknown" };
+      if (bi && bi.ok === 1 && Array.isArray(bi.versionArray) && Number.isInteger(bi.versionArray[0]) && bi.versionArray[0] > 0) {
+        return { major: bi.versionArray[0], minor: bi.versionArray[1] || 0, full: bi.version || "unknown" };
       }
-    } catch (_) {}
-    return { major: 0, minor: 0, full: "unknown" };
+      return { __error: (bi && bi.errmsg) || "buildInfo did not return a valid server version" };
+    } catch (e) { return { __error: e.message || String(e) }; }
   }
 
   // 6.0+ balances by per-shard data size, not chunk count. collStats run via
@@ -94,14 +94,17 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
       const collName = ns.substring(idx + 1);
       const stats = conn.getDB(dbName).runCommand({ collStats: collName });
       if (!stats || stats.ok !== 1) return { __error: (stats && stats.errmsg) || "collStats failed" };
+      if (!stats.shards || typeof stats.shards !== "object" || Array.isArray(stats.shards) || Object.keys(stats.shards).length === 0) {
+        return { __error: "collStats did not return per-shard sizes" };
+      }
       const per = {}; let total = 0;
-      if (stats.shards && typeof stats.shards === "object") {
-        Object.keys(stats.shards).forEach(sh => {
-          const s = stats.shards[sh] || {};
-          const sz = (typeof s.size === "number") ? s.size : 0;
-          per[sh] = { bytes: sz };
-          total += sz;
-        });
+      for (const shard of Object.keys(stats.shards)) {
+        const shardStats = stats.shards[shard];
+        if (!shardStats || typeof shardStats.size !== "number" || !Number.isFinite(shardStats.size) || shardStats.size < 0) {
+          return { __error: "collStats did not return a valid size for shard " + shard };
+        }
+        per[shard] = { bytes: shardStats.size };
+        total += shardStats.size;
       }
       return { perShard: per, total };
     } catch (e) { return { __error: e.message || String(e) }; }
@@ -213,6 +216,7 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
   //           authoritative verdict comes from collStats, with chunk count kept
   //           as supplementary context
   const dstVersion = serverVersion(dstConn);
+  if (isErr(dstVersion)) { print(JSON.stringify({ task: "chunk_distribution_compare", status: "ERROR", message: "Destination version: " + dstVersion.__error })); return; }
   const dstUseUuidChunks = dstVersion.major >= 5;
   const dstUseDataSize = dstVersion.major >= 6;
 
@@ -223,15 +227,21 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
     if (!isErr(c)) {
       srcConn = c;
       srcIsMongos = isMongos(srcConn);
-      srcVersion = serverVersion(srcConn);
-      srcUseUuidChunks = srcVersion.major >= 5;
-      srcUseDataSize = srcVersion.major >= 6;
+      const version = serverVersion(srcConn);
+      if (!isErr(version)) {
+        srcVersion = version;
+        srcUseUuidChunks = srcVersion.major >= 5;
+        srcUseDataSize = srcVersion.major >= 6;
+      } else {
+        srcIsMongos = false;
+      }
     }
   }
 
   const cfgDst = dstConn.getDB("config");
   const shardIdsDst = listShardIds(cfgDst);
   if (isErr(shardIdsDst)) { print(JSON.stringify({ task: "chunk_distribution_compare", status: "ERROR", message: "Destination shards: " + shardIdsDst.__error })); return; }
+  if (shardIdsDst.length === 0) { print(JSON.stringify({ task: "chunk_distribution_compare", status: "ERROR", message: "Destination shards: no shards returned; balance could not be assessed." })); return; }
 
   const colsDst = listShardedCollections(cfgDst);
   if (isErr(colsDst)) { print(JSON.stringify({ task: "chunk_distribution_compare", status: "ERROR", message: "Destination collections: " + colsDst.__error })); return; }
@@ -249,12 +259,18 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
   // ---------------- main loop ----------------
 
   const perNamespaceAll = {};
+  const errors = [];
   let impacted = 0, insufficient = 0;
+
+  function recordFailure(ns, command, message) {
+    errors.push({ ns, command, message });
+    perNamespaceAll[ns] = { assessment: "ERROR", __error: message };
+  }
 
   colsDst.sort((a,b) => a.ns.localeCompare(b.ns)).forEach(meta => {
     // Destination chunk counts (informational on 6.0+; the primary verdict on <6.0)
     const cs = countChunksByShard(cfgDst, meta, dstUseUuidChunks);
-    if (isErr(cs)) { perNamespaceAll[meta.ns] = { __error: cs.__error }; return; }
+    if (isErr(cs)) { recordFailure(meta.ns, "config.chunks", cs.__error); return; }
     const chunkRes = assessBalance(shardIdsDst, cs.perShard || {}, cs.total || 0, WARN_THRESHOLD);
 
     // Destination data-size distribution (primary verdict on 6.0+, where the balancer
@@ -262,10 +278,9 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
     let dataRes = null, dsTotal = 0;
     if (dstUseDataSize) {
       const ds = getDataSizeByShard(dstConn, meta.ns);
-      if (!isErr(ds)) {
-        dsTotal = ds.total;
-        dataRes = assessDataSizeBalance(shardIdsDst, ds.perShard || {}, ds.total || 0, WARN_THRESHOLD);
-      }
+      if (isErr(ds)) { recordFailure(meta.ns, "collStats", ds.__error); return; }
+      dsTotal = ds.total;
+      dataRes = assessDataSizeBalance(shardIdsDst, ds.perShard || {}, ds.total || 0, WARN_THRESHOLD);
     }
 
     // Optional source side-by-side (does not affect status)
@@ -290,10 +305,12 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
     const chunkExplain = buildExplain(meta.ns, chunkRes.ideal, chunkRes.worstDeviation, chunkRes.worstShard, chunkRes.perShard, WARN_THRESHOLD);
     const dataExplain = dataRes ? buildDataSizeExplain(dataRes.ideal, dataRes.perShard, WARN_THRESHOLD) : null;
 
-    // 6.0+: data-size verdict is authoritative. <6.0 or collStats failure: fall back to chunk count.
+    // 6.0+: data-size verdict is authoritative. Older servers use chunk counts.
     const usingDataSize = !!dataRes;
     const primary = usingDataSize ? dataRes : chunkRes;
-    const primaryExplain = usingDataSize ? dataExplain : chunkExplain;
+    const primaryExplain = primary.assessment === "INSUFFICIENT_CHUNKS"
+      ? `Too few chunks (${cs.total}) to assess balance across ${shardIdsDst.length} shards.`
+      : usingDataSize ? dataExplain : chunkExplain;
 
     const rec = {
       assessment: primary.assessment,
@@ -365,7 +382,7 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
     perNamespaceOut = perNamespaceAll;
   } else if (VERBOSITY === "impacted") {
     for (const [ns, rec] of Object.entries(perNamespaceAll)) {
-      if (rec.assessment === "IMBALANCED" || rec.hasJumbo) perNamespaceOut[ns] = rec;
+      if (isErr(rec) || rec.assessment === "INSUFFICIENT_CHUNKS" || rec.assessment === "IMBALANCED" || rec.hasJumbo) perNamespaceOut[ns] = rec;
     }
   } else {
     perNamespaceOut = {};
@@ -373,12 +390,16 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
 
   // status + message
   let status, message;
-  if (colsDst.length === 0) {
+  if (errors.length > 0) {
+    status = "ERROR";
+    message = `Failed to assess balance for ${errors.length} of ${colsDst.length} namespace(s). See data.errors for query failures.`;
+  } else if (colsDst.length === 0) {
     status = "OK";
     message = "No sharded collections found on destination (system namespaces excluded). Nothing to assess.";
-  } else if (impacted > 0) {
+  } else if (impacted > 0 || insufficient > 0) {
     status = "WARN";
-    message = `Imbalance detected on ${impacted} namespace(s) (threshold ${(WARN_THRESHOLD*100).toFixed(0)}%).`;
+    message = impacted > 0 ? `Imbalance detected on ${impacted} namespace(s) (threshold ${(WARN_THRESHOLD*100).toFixed(0)}%).` : "";
+    if (insufficient > 0) message += `${message ? " " : ""}Too few chunks to assess ${insufficient} namespace(s).`;
   } else {
     status = "OK";
     message = "All evaluated sharded collections are evenly balanced (within threshold).";
@@ -400,6 +421,8 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
         : "On MongoDB pre-6.0 the balancer equalizes chunk count per shard. For each collection we read config.chunks, compute an even target (total chunks ÷ shards), and warn if any shard's count is too far above or below the target. If available, the source's spread is included for side-by-side context.",
       summary: {
         namespacesChecked: colsDst.length,
+        namespacesAssessed: colsDst.length - errors.length - insufficient,
+        failedNamespaces: errors.length,
         impactedNamespaces: impacted,
         insufficientForAssessment: insufficient,
         totalShards: shardIdsDst.length,
@@ -410,6 +433,7 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
         maxShardsPerNsInSummary: MAX_SHARDS_PER_NS,
         balanceMetric: dstUseDataSize ? "dataSize" : "chunkCount"
       },
+      errors,
       quickSummary: impactedEntries,
       perNamespace: perNamespaceOut
     }
