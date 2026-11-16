@@ -28,7 +28,7 @@ Start with item 2, then continue with items 1, 3, 4, 5, 6, and 7.
 - [x] Review and stage only the intended fixes, tests, documentation, license,
   workflow, and this plan; keep generated binaries and reports out of Git.
 - [x] Run the local test, workflow, formatting, and secret checks before pushing.
-- [ ] Commit and push the reviewed changes to `main` without rewriting history.
+- [x] Commit and push the reviewed changes to `main` without rewriting history.
 - [ ] Verify the hosted CI run for the pushed commit; repair CI blockers and
   rerun checks if needed.
 
@@ -38,7 +38,13 @@ as part of this item.
 Local gates passed on 2026-11-16: race-enabled Go tests (including the JavaScript
 suites), vet, workflow validation, source vulnerability scanning, formatting,
 Gitleaks on source/configuration, and a URI-specific check of intended files.
-The URI matches were known test fixtures. Hosted CI is pending the push.
+The URI matches were known test fixtures. Commit `0ddeb18` is pushed to `main`.
+Hosted run: https://github.com/idarowan/mf-pre-application-cutover/actions/runs/43884734001
+Linux tests and security/workflow checks passed. The first run could not acquire
+a hosted ARM macOS runner and was cancelled before macOS tests started. The
+workflow now selects the supported `macos-15-intel` standard runner instead;
+both release architectures remain in the build/scan matrix. Item 2 remains open
+until the revised hosted CI run completes.
 
 ## 3. Confirm Publication Rights and Dependency Notices
 

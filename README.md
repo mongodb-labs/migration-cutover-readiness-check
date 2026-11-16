@@ -496,9 +496,12 @@ are not embedded as production checks.
 The [CI workflow](.github/workflows/ci.yml) runs for pull requests, pushes to
 `main`, version tags matching `v*`, and manual dispatches:
 
-- Linux and macOS jobs install the Go version from `go.mod` and Node.js 24, verify
+- Linux and macOS Intel jobs install the Go version from `go.mod` and Node.js 24, verify
   module checksums and Go formatting, run the JavaScript tests explicitly, and run
   `go test -race -count=1 ./...` and `go vet ./...`. Node.js is mandatory in CI.
+- The macOS test job uses `macos-15-intel` to avoid the ARM runner-capacity issue
+  encountered during initial CI activation. Both release architectures are still
+  built and scanned; ARM runtime coverage remains part of platform validation.
 - A separate job validates the workflow with actionlint and scans the source with
   govulncheck. `GOTOOLCHAIN=local` keeps scans and builds on the selected compiler.
 - After those jobs pass, CI builds all four documented release targets, inspects
