@@ -23,13 +23,13 @@ Start with item 2, then continue with items 1, 3, 4, 5, 6, and 7.
 - [ ] Test multi-host, SRV, and IPv6 inputs while preserving authentication,
   TLS options, and direct-member connection behavior.
 
-## 2. Commit, Push, and Verify CI (In Progress)
+## 2. Commit, Push, and Verify CI (Complete)
 
 - [x] Review and stage only the intended fixes, tests, documentation, license,
   workflow, and this plan; keep generated binaries and reports out of Git.
 - [x] Run the local test, workflow, formatting, and secret checks before pushing.
 - [x] Commit and push the reviewed changes to `main` without rewriting history.
-- [ ] Verify the hosted CI run for the pushed commit; repair CI blockers and
+- [x] Verify the hosted CI run for the pushed commit; repair CI blockers and
   rerun checks if needed.
 
 Do not change repository visibility, create release tags, or publish a release
@@ -39,12 +39,16 @@ Local gates passed on 2026-11-16: race-enabled Go tests (including the JavaScrip
 suites), vet, workflow validation, source vulnerability scanning, formatting,
 Gitleaks on source/configuration, and a URI-specific check of intended files.
 The URI matches were known test fixtures. Commit `0ddeb18` is pushed to `main`.
-Hosted run: https://github.com/idarowan/mf-pre-application-cutover/actions/runs/43884734001
-Linux tests and security/workflow checks passed. The first run could not acquire
-a hosted ARM macOS runner and was cancelled before macOS tests started. The
-workflow now selects the supported `macos-15-intel` standard runner instead;
-both release architectures remain in the build/scan matrix. Item 2 remains open
-until the revised hosted CI run completes.
+The first hosted run could not acquire an ARM macOS runner. Commit `76cb501`
+switched to `macos-15-intel` and updated actionlint to `v1.7.12` without removing
+any test or release-build gates.
+
+Verified hosted run for `76cb501`:
+https://github.com/idarowan/mf-pre-application-cutover/actions/runs/43887840463
+
+Linux tests, macOS Intel tests, security/workflow checks, and all four release
+builds/scans passed. The draft-release job correctly skipped the non-tag push.
+The repository remains private; no release tag or release was created.
 
 ## 3. Confirm Publication Rights and Dependency Notices
 
