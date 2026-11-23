@@ -173,12 +173,12 @@ rights approval remains outstanding; completing this audit does not grant it.
 
 - [x] Validate the final local release candidate, including the rename, reports,
   URI handling, documentation, and dependency notices.
-- [ ] Commit and push that candidate, then verify hosted CI for the exact commit.
+- [x] Commit and push that candidate, then verify hosted CI for the exact commit.
 - [ ] Require the test, audit, and build checks on `main` when the account plan
   permits it. GitHub currently blocks private-repo rulesets on this plan:
   upgrade while private or enable the rules immediately after making it public.
-- [ ] Tag the verified commit with the version in `appVersion`.
-- [ ] Review the generated draft, binaries, checksums, license, and third-party
+- [x] Tag the verified commit with the version in `appVersion`.
+- [x] Review the generated draft, binaries, checksums, license, and third-party
   notices before publishing the release.
 - [ ] Change repository visibility only after approval and completion of the
   applicable checks above.
@@ -195,3 +195,24 @@ GitHub Pro or a public repository. Protection remains blocked, not completed.
 The repository is still private. This checkpoint precedes the final commit and
 hosted CI; subsequent run and draft-release records provide that evidence.
 Publication rights from item 3 and approval to publish remain outstanding.
+
+Release verification, 2026-11-23:
+
+- Candidate commit `1e04cafdf78b191d2ad44692493fdeadee30708f` is pushed to
+  `main`; all seven required CI jobs passed in
+  [run 45159505077](https://github.com/idarowan/migration-cutover-readiness-check/actions/runs/45159505077).
+- Annotated tag `v0.8.0` points to that exact commit. All eight tag-workflow jobs,
+  including draft creation, passed in
+  [run 45160272818](https://github.com/idarowan/migration-cutover-readiness-check/actions/runs/45160272818).
+- The draft contains four platform binaries, `SHA256SUMS`, `LICENSE`, and
+  `THIRD_PARTY_NOTICES.md`. All six manifest checksums matched downloaded assets;
+  both notice files matched the tagged source byte for byte.
+- Every binary reports Go 1.26.11, its intended OS/architecture, CGO disabled,
+  trimmed paths, and the clean tagged source revision. The downloaded macOS ARM64
+  binary passed `--help`. Other downloaded targets were inspected, not executed
+  locally; hosted scans and the earlier platform-validation record are separate
+  evidence.
+
+The release remains a draft and the repository remains private. Required branch
+protection is still blocked by the account plan. This completes private release
+preparation, not publication approval or item 7's visibility/protection steps.
