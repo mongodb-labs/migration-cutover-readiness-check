@@ -4,8 +4,7 @@
 .LSOverride
 
 # Go
-/precutover
-/mf-pre-application-cutover
+/migration-cutover-readiness-check
 /dist/
 *.exe
 *.exe~
@@ -15,7 +14,6 @@
 *.test
 *.out
 /vendor/
-/go.sum
 
 # Node.js
 node_modules/
@@ -27,7 +25,9 @@ package-lock.json
 # Output / reports
 *.json
 *.csv
-precutover.log
+/index_details.md
+/out/
+/*.log
 
 # Editor
 .vscode/
@@ -42,4 +42,4 @@ precutover.log
 config.local.*
 destination-uri
 source-uri
-main_test.go
+mongosync*

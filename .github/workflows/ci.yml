@@ -91,7 +91,7 @@ jobs:
         goos: [darwin, linux]
         goarch: [amd64, arm64]
     env:
-      ARTIFACT_NAME: precutover-${{ matrix.goos }}-${{ matrix.goarch }}
+      ARTIFACT_NAME: migration-cutover-readiness-check-${{ matrix.goos }}-${{ matrix.goarch }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -108,7 +108,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           go build -mod=readonly -trimpath -o "dist/${ARTIFACT_NAME}" .
-          cp LICENSE dist/LICENSE
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
       - name: Inspect compiler and scan binary
         run: |
           go version -m "dist/${ARTIFACT_NAME}"
@@ -120,6 +120,7 @@ jobs:
           path: |
             dist/${{ env.ARTIFACT_NAME }}
             dist/LICENSE
+            dist/THIRD_PARTY_NOTICES.md
           if-no-files-found: error
           retention-days: 7
 
@@ -135,19 +136,19 @@ jobs:
       - name: Download verified binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          pattern: precutover-*
+          pattern: migration-cutover-readiness-check-*
           path: dist
           merge-multiple: true
       - name: Generate and verify checksums
         working-directory: dist
         run: |
-          sha256sum precutover-* LICENSE > SHA256SUMS
+          sha256sum migration-cutover-readiness-check-* LICENSE THIRD_PARTY_NOTICES.md > SHA256SUMS
           sha256sum --check SHA256SUMS
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" dist/precutover-* dist/LICENSE dist/SHA256SUMS \
+          gh release create "$RELEASE_TAG" dist/migration-cutover-readiness-check-* dist/LICENSE dist/THIRD_PARTY_NOTICES.md dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "$RELEASE_TAG" --generate-notes

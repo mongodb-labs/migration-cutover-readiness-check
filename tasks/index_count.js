@@ -101,8 +101,29 @@
     return differences.length > 0 && indexSignature(sourceIndex) === indexSignature(normalized) ? differences : null;
   }
 
-  function compareIndexes(sourceIndexes, destinationIndexes) {
-    const remaining = destinationIndexes.slice();
+  function isMongosyncTemporaryIndex(index, sourceIndexes) {
+    if (index.name !== "_mongosync_dummy_shard_key_index" ||
+        sourceIndexes.some(sourceIndex => sourceIndex.name === index.name)) return false;
+    return sourceIndexes.some(sourceIndex => indexSignature(index) === indexSignature({
+      key: { ...sourceIndex.key, _id: 1, c2c_key_reserved: 1 }
+    }));
+  }
+
+  function compareIndexes(sourceIndexes, destinationIndexes, destinationIsSharded) {
+    const expected = [];
+    const remaining = destinationIndexes.filter(index => {
+      if (comparisonMode !== "mongosync-precommit" || !destinationIsSharded ||
+          !isMongosyncTemporaryIndex(index, sourceIndexes)) return true;
+      expected.push({
+        kind: "temporaryIndex",
+        sourceIndex: null,
+        destinationIndex: index.name,
+        differences: [{ option: "presence", source: false, destination: true }],
+        reason: "Expected temporary mongosync shard-key index; mongosync drops it during commit. Do not drop it manually."
+      });
+      return false;
+    });
+    const expectedExtraCount = expected.length;
     const unmatchedSource = sourceIndexes.filter(sourceIndex => {
       const signature = indexSignature(sourceIndex);
       const position = remaining.findIndex(destinationIndex => indexSignature(destinationIndex) === signature);
@@ -111,7 +132,6 @@
       return false;
     });
     const missing = [];
-    const expected = [];
     for (const sourceIndex of unmatchedSource) {
       const position = comparisonMode === "mongosync-precommit"
         ? remaining.findIndex(destinationIndex => mongosyncDifferences(sourceIndex, destinationIndex) !== null)
@@ -122,12 +142,14 @@
       }
       const destinationIndex = remaining.splice(position, 1)[0];
       expected.push({
+        kind: "temporaryOptions",
         sourceIndex: sourceIndex.name || "<noname>",
         destinationIndex: destinationIndex.name || "<noname>",
-        differences: mongosyncDifferences(sourceIndex, destinationIndex)
+        differences: mongosyncDifferences(sourceIndex, destinationIndex),
+        reason: "Expected temporary mongosync index attributes; mongosync restores them during commit."
       });
     }
-    return { missing, extra: remaining.map(index => index.name || "<noname>"), expected };
+    return { missing, extra: remaining.map(index => index.name || "<noname>"), expected, expectedExtraCount };
   }
 
   // Returns a catalog plus non-fatal collection/db errors.
@@ -166,7 +188,7 @@
   }
 
   function isImpacted(rec) {
-    return rec.countsDiffer || rec.hadError || ((rec.missingOnDestination || []).length > 0) || ((rec.extraOnDestination || []).length > 0);
+    return rec.unexpectedCountsDiffer || rec.hadError || ((rec.missingOnDestination || []).length > 0) || ((rec.extraOnDestination || []).length > 0);
   }
 
   const sourceConn = safeConnect(SOURCE_URI);
@@ -194,6 +216,7 @@
     const namespaces = Array.from(nsSet).sort();
 
     let impacted = 0, onlyOnSource = 0, onlyOnDestination = 0, totalSourceIndexes = 0, totalDestinationIndexes = 0, totalMissing = 0, totalExtra = 0, namespacesWithErrors = 0;
+    let expectedTemporaryIndexes = 0;
 
     const perNsAll = {};
     const expectedDifferences = [];
@@ -206,15 +229,17 @@
       totalSourceIndexes += s.count;
       totalDestinationIndexes += d.count;
 
-      const comparison = compareIndexes(s.indexes, d.indexes);
+      const comparison = compareIndexes(s.indexes, d.indexes, dstTopology.type === "mongos");
       const missingOnDest = comparison.missing;
       const extraOnDest = comparison.extra;
       for (const expected of comparison.expected) expectedDifferences.push({ namespace: ns, ...expected });
+      expectedTemporaryIndexes += comparison.expectedExtraCount;
 
       const countsDiffer = s.count !== d.count;
+      const unexpectedCountsDiffer = s.count !== d.count - comparison.expectedExtraCount;
       const hadError = !!(s.hadError || d.hadError);
 
-      if (countsDiffer || missingOnDest.length > 0 || extraOnDest.length > 0 || hadError) impacted++;
+      if (unexpectedCountsDiffer || missingOnDest.length > 0 || extraOnDest.length > 0 || hadError) impacted++;
       if (existsOnSource && !existsOnDest) onlyOnSource++;
       if (!existsOnSource && existsOnDest) onlyOnDestination++;
       totalMissing += missingOnDest.length;
@@ -227,13 +252,18 @@
         sourceCount: s.count,
         destinationCount: d.count,
         countsDiffer,
+        unexpectedCountsDiffer,
         missingOnDestination: missingOnDest,
         extraOnDestination: extraOnDest,
+        expectedDifferenceCount: comparison.expected.length,
+        expectedIndexNames: comparison.expected.map(expected => expected.destinationIndex),
+        expectedReasons: Array.from(new Set(comparison.expected.map(expected => expected.reason))),
         hadError,
         errorDetail: (s.error || d.error) || undefined
       };
+      base.assessment = isImpacted(base) ? "WARN" : comparison.expected.length > 0 ? "EXPECTED" : "OK";
 
-      if (INCLUDE_NAMES || isImpacted(base)) {
+      if (INCLUDE_NAMES || isImpacted(base) || base.expectedDifferenceCount > 0) {
         base.sourceIndexNames = s.names;
         base.destinationIndexNames = d.names;
       }
@@ -243,7 +273,7 @@
 
     // Build a small quickSummary for both missing destination indexes and destination-only indexes.
     const impactedEntries = Object.entries(perNsAll)
-      .filter(([, rec]) => (rec.missingOnDestination || []).length > 0 || (rec.extraOnDestination || []).length > 0 || rec.countsDiffer || rec.hadError)
+      .filter(([, rec]) => isImpacted(rec) || rec.expectedDifferenceCount > 0)
       .sort((a, b) => {
         const aDiff = (a[1].missingOnDestination || []).length + (a[1].extraOnDestination || []).length;
         const bDiff = (b[1].missingOnDestination || []).length + (b[1].extraOnDestination || []).length;
@@ -264,7 +294,11 @@
         moreMissing: Math.max(0, miss.length - missingSample.length),
         extraCount: extra.length,
         extraSample,
-        moreExtra: Math.max(0, extra.length - extraSample.length)
+        moreExtra: Math.max(0, extra.length - extraSample.length),
+        assessment: rec.assessment,
+        expectedDifferenceCount: rec.expectedDifferenceCount,
+        expectedIndexNames: rec.expectedIndexNames,
+        expectedReasons: rec.expectedReasons
       };
     });
 
@@ -274,7 +308,7 @@
       perNsOut = perNsAll;
     } else if (VERBOSITY === "impacted") {
       for (const [ns, rec] of Object.entries(perNsAll)) {
-        if (isImpacted(rec)) perNsOut[ns] = rec;
+        if (isImpacted(rec) || rec.expectedDifferenceCount > 0) perNsOut[ns] = rec;
       }
     } else { // "summary"
       perNsOut = {};
@@ -292,7 +326,9 @@
     }
     if (comparisonMode === "mongosync-precommit") {
       if (status === "OK") message = "Application index definitions match pre-cutover expectations.";
-      message += ` ${expectedDifferences.length} expected temporary index difference(s) recorded in data.expectedDifferences. Recheck with --strict after cutover.`;
+      message += ` ${expectedDifferences.length} expected temporary index difference(s) recorded in data.expectedDifferences.`;
+      if (expectedTemporaryIndexes > 0) message += ` ${expectedTemporaryIndexes} temporary mongosync shard-key index(es) are expected to be dropped by mongosync during commit; do not drop them manually.`;
+      message += " Recheck with --strict after cutover.";
     }
 
     const out = {
@@ -316,6 +352,7 @@
           totalMissingIndexes: totalMissing,
           totalExtraIndexesOnDestination: totalExtra,
           expectedMongosyncDifferences: expectedDifferences.length,
+          expectedTemporaryIndexesOnDestination: expectedTemporaryIndexes,
           namespacesWithErrors,
           verbosity: VERBOSITY,
           maxNsInSummary: MAX_NS_SUMMARY,

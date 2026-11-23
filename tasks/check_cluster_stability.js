@@ -17,6 +17,7 @@
   const shardDirectPort = typeof SHARD_DIRECT_PORT === "undefined" ? null : Number(SHARD_DIRECT_PORT);
   const modifyShardPort = typeof modifyPort === "undefined" ? true : modifyPort;
   let destinationMajorVersion = null;
+  let destinationAuthSource = null;
 
   function emit(status, message, data) {
     const result = { task: TASK, status: status, message: message };
@@ -87,7 +88,10 @@
   }
 
   function makeDirectURI(uri, memberName, replicaSetName, isShardConnection = false) {
-    const originalURI = new URL(uri);
+    const components = /^(mongodb(?:\+srv)?:\/\/)([^/?#]*)(.*)$/.exec(uri);
+    if (!components) throw new Error("Expected a mongodb:// or mongodb+srv:// connection string.");
+    const userInfo = components[2].slice(0, components[2].lastIndexOf("@") + 1);
+    const originalURI = new URL(components[1] + userInfo + memberName + components[3]);
     const memberURI = new URL(`mongodb://${memberName}`);
     const wasSRV = originalURI.protocol === "mongodb+srv:";
     originalURI.protocol = "mongodb:";
@@ -103,7 +107,7 @@
 
     for (const key of Array.from(originalURI.searchParams.keys())) {
       const normalized = key.toLowerCase();
-      if (normalized === "srvservicename" || normalized === "srvmaxhosts" || normalized === "replicaset" || normalized === "directconnection") {
+      if (normalized === "srvservicename" || normalized === "srvmaxhosts" || normalized === "replicaset" || normalized === "directconnection" || normalized === "loadbalanced") {
         originalURI.searchParams.delete(key);
       }
     }
@@ -114,11 +118,11 @@
       const normalized = key.toLowerCase();
       return normalized === "tls" || normalized === "ssl";
     });
-    if ((wasSRV || useDirectDefaults) && !hasTLSOption) originalURI.searchParams.set("tls", "true");
+    if (wasSRV && !hasTLSOption) originalURI.searchParams.set("tls", "true");
 
     const hasAuthSource = Array.from(originalURI.searchParams.keys()).some((key) => key.toLowerCase() === "authsource");
-    if (!hasAuthSource && (useDirectDefaults || (wasSRV && (!originalURI.pathname || originalURI.pathname === "/")))) {
-      originalURI.searchParams.set("authSource", "admin");
+    if (!hasAuthSource && wasSRV && destinationAuthSource !== null) {
+      originalURI.searchParams.set("authSource", destinationAuthSource);
     }
     if (useDirectDefaults) {
       for (const option of ["connectTimeoutMS", "serverSelectionTimeoutMS"]) {
@@ -172,6 +176,16 @@
     const admin = seedConnection.getDB("admin");
     hello = admin.runCommand({ hello: 1 });
     if (!hello || hello.ok !== 1) hello = admin.runCommand({ isMaster: 1 });
+    if (DEST_URI.startsWith("mongodb+srv://") &&
+        !Array.from(new URL(DEST_URI).searchParams.keys()).some((key) => key.toLowerCase() === "authsource")) {
+      const authentication = admin.runCommand({ connectionStatus: 1 });
+      const users = authentication && authentication.authInfo && authentication.authInfo.authenticatedUsers;
+      if (!authentication || authentication.ok !== 1 || !Array.isArray(users) || users.length > 1 ||
+          (users.length === 1 && (typeof users[0].db !== "string" || !users[0].db))) {
+        throw new Error("Unable to determine the SRV connection's authentication database for direct member checks.");
+      }
+      if (users.length === 1) destinationAuthSource = users[0].db;
+    }
   } catch (error) {
     emit("ERROR", "Failed to connect to the destination or inspect its topology: " + errorText(error));
     return;

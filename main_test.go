@@ -17,6 +17,27 @@ import (
 	"time"
 )
 
+func TestApplicationIdentity(t *testing.T) {
+	if appName != "migration-cutover-readiness-check" {
+		t.Fatalf("unexpected application name: %s", appName)
+	}
+	if sourceURIEnv != "MIGRATION_CUTOVER_READINESS_CHECK_SOURCE_URI" || destURIEnv != "MIGRATION_CUTOVER_READINESS_CHECK_DEST_URI" {
+		t.Fatal("URI environment variables do not match the application name")
+	}
+	output, err := json.Marshal(JSONReport{MigrationCutoverReadinessCheckVersion: appVersion, Results: []TaskResult{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(output, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	version, _ := json.Marshal(appVersion)
+	if len(envelope) != 2 || !bytes.Equal(envelope["migrationCutoverReadinessCheckVersion"], version) || string(envelope["results"]) != "[]" {
+		t.Fatalf("unexpected report schema: %s", output)
+	}
+}
+
 func TestReadURIFileRequiresOwnerOnlyPermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX permission bits are not supported on Windows")
@@ -75,6 +96,93 @@ func TestEmbeddedTasksAreAvailable(t *testing.T) {
 		if !strings.HasPrefix(task.path, "tasks/") || !strings.HasSuffix(task.path, ".js") {
 			t.Errorf("unexpected embedded task path: %s", task.path)
 		}
+	}
+}
+
+func TestThirdPartyNotices(t *testing.T) {
+	noticeBytes, err := os.ReadFile("THIRD_PARTY_NOTICES.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalize := func(text string) string {
+		return strings.Join(strings.Fields(strings.ReplaceAll(text, "\u00a9", "(c)")), " ")
+	}
+	notices := normalize(string(noticeBytes))
+	words := make(map[string]bool)
+	for _, word := range strings.Fields(notices) {
+		words[strings.Trim(word, ",:;()`")] = true
+	}
+	if !words[runtime.Version()] {
+		t.Fatalf("review third-party notices for compiler %s", runtime.Version())
+	}
+	checkFile := func(filePath string) {
+		t.Helper()
+		text, err := os.ReadFile(filePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(bytes.TrimSpace(text)) == 0 || !strings.Contains(notices, normalize(string(text))) {
+			t.Errorf("third-party notices do not retain %s", filePath)
+		}
+	}
+	checkFile(filepath.Join(runtime.GOROOT(), "LICENSE"))
+	for _, moduleName := range []string{"crypto", "net", "sys", "text"} {
+		for _, fileName := range []string{"LICENSE", "PATENTS"} {
+			checkFile(filepath.Join(runtime.GOROOT(), "src", "vendor", "golang.org", "x", moduleName, fileName))
+		}
+	}
+	checkedModules := make(map[string]bool)
+	for _, goos := range []string{"darwin", "linux"} {
+		for _, goarch := range []string{"amd64", "arm64"} {
+			command := exec.Command("go", "list", "-mod=readonly", "-deps", "-json", ".")
+			command.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch)
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("list %s/%s dependencies: %v\n%s", goos, goarch, err, output)
+			}
+			decoder := json.NewDecoder(bytes.NewReader(output))
+			for {
+				var dependency struct {
+					Module *struct {
+						Path, Version, Dir string
+						Main               bool
+						Replace            *json.RawMessage
+					}
+				}
+				if err := decoder.Decode(&dependency); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				module := dependency.Module
+				if module == nil || module.Main || checkedModules[module.Path] {
+					continue
+				}
+				checkedModules[module.Path] = true
+				if module.Replace != nil || !words[module.Path] || !words[module.Version] {
+					t.Errorf("review third-party notices for %s@%s (replacement: %t)", module.Path, module.Version, module.Replace != nil)
+				}
+				files, err := os.ReadDir(module.Dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				foundLicense := false
+				for _, file := range files {
+					name := strings.ToUpper(file.Name())
+					isLicense := strings.HasPrefix(name, "LICENSE") || strings.HasPrefix(name, "LICENCE") || strings.HasPrefix(name, "COPYING")
+					if !file.IsDir() && (isLicense || strings.HasPrefix(name, "NOTICE") || strings.HasPrefix(name, "PATENTS")) {
+						checkFile(filepath.Join(module.Dir, file.Name()))
+						foundLicense = foundLicense || isLicense
+					}
+				}
+				if !foundLicense {
+					t.Errorf("no root license found for %s; review its licensing", module.Path)
+				}
+			}
+		}
+	}
+	if len(checkedModules) == 0 {
+		t.Fatal("no production modules checked")
 	}
 }
 
@@ -214,7 +322,7 @@ func TestCLIProgress(t *testing.T) {
 		t.Skip("test helper uses a POSIX shell")
 	}
 	tempDir := t.TempDir()
-	binaryPath := filepath.Join(tempDir, "precutover")
+	binaryPath := filepath.Join(tempDir, "migration-cutover-readiness-check")
 	if output, err := exec.Command("go", "build", "-o", binaryPath, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, output)
 	}
@@ -320,7 +428,8 @@ exit "${FAKE_EXIT_CODE:-0}"
 			runDir := t.TempDir()
 			reportPath := filepath.Join(runDir, "report.json")
 			csvPath := filepath.Join(runDir, "summary.csv")
-			command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--out", reportPath, "--csv-out", csvPath, "--no-progress")
+			markdownPath := filepath.Join(runDir, "summary.md")
+			command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--out", reportPath, "--csv-out", csvPath, "--summary-out", markdownPath, "--no-progress")
 			command.Dir = runDir
 			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_STATUS="+testCase.status, "FAKE_EXIT_CODE="+testCase.childExit)
 			output, err := command.CombinedOutput()
@@ -354,6 +463,12 @@ exit "${FAKE_EXIT_CODE:-0}"
 				if result.Status != testCase.wantStatus {
 					t.Fatalf("task status = %q, want %q", result.Status, testCase.wantStatus)
 				}
+				if testCase.childExit == "0" && result.Raw != "" {
+					t.Fatal("parsed task JSON must not be duplicated in raw")
+				}
+				if testCase.childExit != "0" && result.Raw == "" {
+					t.Fatal("failed subprocess output must remain available for diagnostics")
+				}
 				if testCase.name == "unknown-status" && strings.Contains(result.Message, testCase.status) {
 					t.Fatal("invalid-status diagnostic must not echo the untrusted status value")
 				}
@@ -361,20 +476,60 @@ exit "${FAKE_EXIT_CODE:-0}"
 			if data, err := os.ReadFile(csvPath); err != nil || !bytes.HasPrefix(data, []byte("task,status,message")) {
 				t.Fatalf("CSV report was not written: %v", err)
 			}
-			if data, err := os.ReadFile(filepath.Join(runDir, "precutover.log")); err != nil || !bytes.Contains(data, []byte("done")) {
+			if data, err := os.ReadFile(markdownPath); err != nil || !bytes.HasPrefix(data, []byte("# migration-cutover-readiness-check Report")) || !bytes.Contains(output, []byte(markdownPath)) {
+				t.Fatalf("Markdown report was not written or linked: %v", err)
+			}
+			if data, err := os.ReadFile(filepath.Join(runDir, "migration-cutover-readiness-check.log")); err != nil || !bytes.Contains(data, []byte("done")) {
 				t.Fatalf("completion was not logged: %v", err)
 			}
 		})
 	}
-	for _, variant := range []string{"summary", "per-namespace", "quick-summary"} {
-		t.Run("csv-failure/"+variant, func(t *testing.T) {
+	t.Run("index-markdown", func(t *testing.T) {
+		runDir := t.TempDir()
+		csvPath := filepath.Join(runDir, "index_details.csv")
+		const previousCSV = "existing CSV report\n"
+		if err := os.WriteFile(csvPath, []byte(previousCSV), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(TaskResult{Task: "index_count_compare", Status: "OK", Message: "Expected migration differences.", Data: map[string]any{
+			"summary": map[string]any{"expectedMongosyncDifferences": 1},
+			"quickSummary": []any{map[string]any{
+				"ns": "application.orders", "assessment": "EXPECTED", "sourceCount": 1, "destinationCount": 2,
+				"expectedDifferenceCount": 1, "expectedIndexNames": []any{"_mongosync_dummy_shard_key_index"},
+				"expectedReasons": []any{"Removed during commit. Do not drop manually."},
+			}},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--out", filepath.Join(runDir, "report.json"), "--no-progress")
+		command.Dir = runDir
+		command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_RESULT="+string(payload), "FAKE_EXIT_CODE=0")
+		output, err := command.CombinedOutput()
+		if err != nil || !bytes.Contains(output, []byte("index_details.md")) {
+			t.Fatalf("automatic Markdown report was not linked: %v\n%s", err, output)
+		}
+		contents, err := os.ReadFile(filepath.Join(runDir, "index_details.md"))
+		if err != nil || !bytes.HasPrefix(contents, []byte("# Index Details\n")) || !bytes.Contains(contents, []byte("| application.orders | EXPECTED | 1 / 2 |")) {
+			t.Fatalf("automatic index Markdown report is incorrect: %v\n%s", err, contents)
+		}
+		if contents, err := os.ReadFile(csvPath); err != nil || string(contents) != previousCSV {
+			t.Fatalf("existing CSV report was changed: %v", err)
+		}
+	})
+	for _, variant := range []string{"summary", "markdown", "per-namespace", "quick-summary"} {
+		t.Run("output-failure/"+variant, func(t *testing.T) {
 			runDir := t.TempDir()
 			reportPath := filepath.Join(runDir, "report.json")
 			args := []string{"--mongosh-path", helperPath, "--out", reportPath, "--no-progress"}
-			blockedPath := filepath.Join(runDir, "index_details.csv")
-			expectedLog := "write index details csv failed"
+			blockedPath := filepath.Join(runDir, "index_details.md")
+			expectedLog := "write index details markdown failed"
 			result := TaskResult{Task: "fake", Status: "OK", Message: "completed"}
-			if variant == "summary" {
+			if variant == "markdown" {
+				blockedPath = filepath.Join(runDir, "summary.md")
+				args = append(args, "--summary-out", blockedPath)
+				expectedLog = "write summary markdown failed"
+			} else if variant == "summary" {
 				blockedPath = filepath.Join(runDir, "summary.csv")
 				args = append(args, "--csv-out", blockedPath)
 				expectedLog = "write summary csv failed"
@@ -399,21 +554,21 @@ exit "${FAKE_EXIT_CODE:-0}"
 			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_RESULT="+string(payload), "FAKE_EXIT_CODE=0")
 			output, err := command.CombinedOutput()
 			if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 1 {
-				t.Fatalf("CSV failure did not exit 1: %v\n%s", err, output)
+				t.Fatalf("output failure did not exit 1: %v\n%s", err, output)
 			}
 			if strings.Contains(string(output), "checks passed") || !strings.Contains(string(output), filepath.Base(blockedPath)) {
-				t.Fatalf("CSV failure was not reported clearly: %s", output)
+				t.Fatalf("output failure was not reported clearly: %s", output)
 			}
 			if data, err := os.ReadFile(reportPath); err != nil || !json.Valid(data) {
-				t.Fatalf("JSON report should precede the CSV failure: %v", err)
+				t.Fatalf("JSON report should precede the output failure: %v", err)
 			}
-			logOutput, err := os.ReadFile(filepath.Join(runDir, "precutover.log"))
+			logOutput, err := os.ReadFile(filepath.Join(runDir, "migration-cutover-readiness-check.log"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Contains(logOutput, []byte(expectedLog)) || bytes.Contains(logOutput, []byte("printed terminal verdict")) ||
-				bytes.Contains(logOutput, []byte("wrote summary csv")) || bytes.Contains(logOutput, []byte("wrote index details csv")) {
-				t.Fatalf("CSV failure was logged as success: %s", logOutput)
+				bytes.Contains(logOutput, []byte("wrote summary csv")) || bytes.Contains(logOutput, []byte("wrote summary markdown")) || bytes.Contains(logOutput, []byte("wrote index details markdown")) {
+				t.Fatalf("output failure was logged as success: %s", logOutput)
 			}
 		})
 	}
@@ -438,7 +593,7 @@ exit "${FAKE_EXIT_CODE:-0}"
 			if taskStatus == "SKIP" {
 				wantCount = 0
 			}
-			if len(report.Results) != wantCount || report.PreCutoverVersion != appVersion {
+			if len(report.Results) != wantCount || report.MigrationCutoverReadinessCheckVersion != appVersion {
 				t.Fatalf("unexpected report: %+v", report)
 			}
 			if got, want := command.ProcessState.ExitCode(), resultsExitCode(report.Results); got != want {
@@ -589,8 +744,6 @@ func TestFinishCSVPropagatesErrors(t *testing.T) {
 
 func TestCSVWritersPreserveRecords(t *testing.T) {
 	const sample = `field,"quoted"`
-	indexHeader := []string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"}
-	indexRows := [][]string{indexHeader, {"application.orders", "2", "1", "1", sample, "0", "0", "", "0"}}
 	for _, testCase := range []struct {
 		name  string
 		write func(string) error
@@ -599,16 +752,6 @@ func TestCSVWritersPreserveRecords(t *testing.T) {
 		{"summary", func(path string) error {
 			return writeSummaryCSV(path, []TaskResult{{Task: "task", Status: "WARN", Message: sample + "\nnext line"}})
 		}, [][]string{{"task", "status", "message"}, {"task", "WARN", sample + " next line"}}},
-		{"per-namespace", func(path string) error {
-			return writeIndexDetailsFromPerNamespace(path, map[string]any{
-				"application.orders": map[string]any{"sourceCount": 2, "destinationCount": 1, "missingOnDestination": []any{sample}},
-			})
-		}, indexRows},
-		{"quick-summary", func(path string) error {
-			return writeIndexDetailsFromQuickSummary(path, []any{
-				map[string]any{"ns": "application.orders", "sourceCount": 2, "destinationCount": 1, "missingCount": 1, "missingSample": []any{sample}},
-			})
-		}, indexRows},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "report.csv")
@@ -630,6 +773,175 @@ func TestCSVWritersPreserveRecords(t *testing.T) {
 	}
 }
 
+func TestIndexDetailsMarkdownIncludesExpectedDifferences(t *testing.T) {
+	const indexName = "_mongosync_dummy_shard_key_index"
+	const reason = `Expected temporary mongosync index, removed during "commit".`
+	for _, format := range []string{"perNamespace", "quickSummary"} {
+		for _, taskStatus := range []string{"OK", "WARN"} {
+			t.Run(format+"/"+taskStatus, func(t *testing.T) {
+				record := map[string]any{
+					"ns":                      "application.orders",
+					"sourceCount":             1,
+					"destinationCount":        2,
+					"assessment":              "EXPECTED",
+					"expectedDifferenceCount": 1,
+					"expectedIndexNames":      []any{indexName},
+					"expectedReasons":         []any{reason},
+				}
+				data := map[string]any{"summary": map[string]any{"expectedMongosyncDifferences": 1}}
+				if format == "perNamespace" {
+					data[format] = map[string]any{"application.orders": record}
+				} else {
+					data[format] = []any{record}
+				}
+				path := filepath.Join(t.TempDir(), "index_details.md")
+				results := []TaskResult{{Task: "index_count_compare", Status: taskStatus, Data: data}}
+				wrote, err := maybeWriteIndexDetailsMarkdown(path, results)
+				if err != nil || !wrote {
+					t.Fatalf("expected differences were not exported: wrote=%v error=%v", wrote, err)
+				}
+				contents, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, expected := range []string{"# Index Details\n", "| application.orders | EXPECTED | 1 / 2 | 0 | 0 |", "1 expected difference(s)", markdownCell(indexName), reason} {
+					if !bytes.Contains(contents, []byte(expected)) {
+						t.Errorf("index Markdown missing %q: %s", expected, contents)
+					}
+				}
+				var terminal bytes.Buffer
+				printTerminalSummary(&terminal, results, "report.json", "", "summary.md", wrote)
+				if !strings.Contains(terminal.String(), "index_details.md") {
+					t.Fatalf("terminal did not link the Markdown index details: %s", terminal.String())
+				}
+			})
+		}
+	}
+}
+
+func TestIndexDetailsMarkdownSkipsEmptyReports(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		results []TaskResult
+	}{
+		{"no-index-task", []TaskResult{{Task: "other", Status: "WARN"}}},
+		{"matching-indexes", []TaskResult{{Task: "index_count_compare", Status: "OK", Data: map[string]any{"perNamespace": map[string]any{"application.orders": map[string]any{"assessment": "OK", "sourceCount": 1, "destinationCount": 1}}}}}},
+		{"unavailable-catalog", []TaskResult{{Task: "index_count_compare", Status: "WARN", Data: map[string]any{"summary": map[string]any{"totalMissingIndexes": 1}}}}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "index_details.md")
+			wrote, err := maybeWriteIndexDetailsMarkdown(path, testCase.results)
+			if err != nil || wrote {
+				t.Fatalf("empty index report should not be written: wrote=%v error=%v", wrote, err)
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("empty report created an output file: %v", err)
+			}
+		})
+	}
+}
+
+func TestIndexDetailsMarkdownCatalogFormats(t *testing.T) {
+	for _, format := range []string{"perNamespace", "quickSummary"} {
+		t.Run(format, func(t *testing.T) {
+			record := map[string]any{
+				"ns": "application.orders", "assessment": "WARN", "sourceCount": 7, "destinationCount": 2,
+				"missingCount": 6, "missingSample": []any{"missing|name\n<script>"}, "moreMissing": 5,
+				"extraCount": 1, "extraSample": []any{"unexpected_index"},
+				"missingOnDestination": []any{"missing|name\n<script>", "second", "third", "fourth", "fifth", "sixth"},
+				"extraOnDestination":   []any{"unexpected_index"},
+			}
+			data := map[string]any{"summary": map[string]any{"totalMissingIndexes": 6, "totalExtraIndexesOnDestination": 1}}
+			if format == "perNamespace" {
+				data[format] = map[string]any{"application.orders": record}
+			} else {
+				data[format] = []any{record}
+			}
+			before, err := json.Marshal(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "index_details.md")
+			wrote, err := maybeWriteIndexDetailsMarkdown(path, []TaskResult{{Task: "index_count_compare", Status: "WARN", Data: data}})
+			if err != nil || !wrote {
+				t.Fatalf("index details were not written: wrote=%v error=%v", wrote, err)
+			}
+			contents, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, expected := range []string{"| application.orders | WARN | 7 / 2 | 6: missing&#124;name<br>&lt;script&gt;", "1: unexpected&#95;index"} {
+				if !bytes.Contains(contents, []byte(expected)) {
+					t.Errorf("index Markdown missing %q: %s", expected, contents)
+				}
+			}
+			if format == "quickSummary" && !bytes.Contains(contents, []byte("(+5 more)")) {
+				t.Fatal("truncated names must remain explicit")
+			}
+			if format == "perNamespace" && !bytes.Contains(contents, []byte("sixth")) {
+				t.Fatal("full namespace details must retain every index name")
+			}
+			after, err := json.Marshal(data)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatal("Markdown rendering changed the original JSON data")
+			}
+		})
+	}
+}
+
+func TestSummaryMarkdownDetails(t *testing.T) {
+	var results []TaskResult
+	fixture := `[
+		{"task":"chunk_distribution_compare","status":"WARN","message":"Two collections need review.","data":{"balanceNarrative":"Destination sizes, not missing documents.","guidance":"Wait until commit.","quickSummary":[
+			{"ns":"crm.__counters","assessment":"IMBALANCED","shards":[{"shard":"shard-a","amount":"37 B","sharePercent":100},{"shard":"shard-b","amount":"0 B","sharePercent":0}],"targetPerShard":"18.5 B","explain":"100% deviation; limit 25%.","context":"One document cannot be split."},
+			{"ns":"application.failed","assessment":"ERROR","explain":"collStats denied"}
+		]}},
+		{"task":"index_count_compare","status":"WARN","message":"One mismatch.","data":{"expectedDifferences":[{"namespace":"crm.accounts","kind":"temporaryOptions","destinationIndex":"domain_1","differences":[{"option":"unique","source":true,"destination":false}],"reason":"Restored during commit."}],"quickSummary":[
+			{"ns":"crm.accounts","assessment":"EXPECTED","sourceCount":7,"destinationCount":8,"missingCount":0,"extraCount":0},
+			{"ns":"application.orders","assessment":"WARN","sourceCount":2,"destinationCount":1,"missingCount":2,"missingSample":["customer_1"],"moreMissing":1,"extraCount":1,"extraSample":["unexpected_1"]},
+			{"ns":"__mdb_internal_atlas.availability","assessment":"WARN","sourceCount":0,"destinationCount":1,"extraCount":1,"extraSample":["_id_"]}
+		]}}
+	]`
+	if err := json.Unmarshal([]byte(fixture), &results); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := renderSummaryMarkdown(&output, results); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"## Overview", "## Shard Balance", "crm.&#95;&#95;counters", "shard-a: 37 B (100% of total)<br>shard-b: 0 B (0% of total)", "18.5 B", "100% deviation; limit 25%", "One document cannot be split", "application.failed", "collStats denied", "## Index Differences", "unique: true -&gt; false", "2: customer&#95;1 (+1 more)", "1: unexpected&#95;1", "Atlas service metadata", "does not authorize application cutover"} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("Markdown missing %q: %s", expected, output.String())
+		}
+	}
+}
+
+func TestSummaryMarkdownEscapingAndErrors(t *testing.T) {
+	var output bytes.Buffer
+	result := TaskResult{Task: "custom", Status: "WARN", Message: "pipe|line\n<script>unsafe</script> [link](target) `code` mongodb://user:secret@host/admin"}
+	if err := renderSummaryMarkdown(&output, []TaskResult{result}); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"<script>", "[link]", "`code`", "secret", "pipe|line"} {
+		if strings.Contains(output.String(), forbidden) {
+			t.Fatalf("unescaped or sensitive text %q in Markdown", forbidden)
+		}
+	}
+	if !strings.Contains(output.String(), "pipe&#124;line<br>&lt;script&gt;") {
+		t.Fatalf("multiline Markdown cell was not escaped: %s", output.String())
+	}
+	writeFailure := errors.New("write failed")
+	if err := renderSummaryMarkdown(&csvTestOutput{writeErr: writeFailure}, nil); !errors.Is(err, writeFailure) {
+		t.Fatalf("write failure was lost: %v", err)
+	}
+	if err := renderSummaryMarkdown(&csvTestOutput{shortWrite: true}, nil); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write was lost: %v", err)
+	}
+	if err := writeSummaryMarkdown(t.TempDir(), nil); err == nil {
+		t.Fatal("writing Markdown to a directory must fail")
+	}
+}
+
 func TestOutputFilesAreOwnerOnly(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX permission bits are not supported on Windows")
@@ -638,7 +950,8 @@ func TestOutputFilesAreOwnerOnly(t *testing.T) {
 	paths := []string{
 		filepath.Join(testDir, "report.json"),
 		filepath.Join(testDir, "summary.csv"),
-		filepath.Join(testDir, "index_details.csv"),
+		filepath.Join(testDir, "index_details.md"),
+		filepath.Join(testDir, "summary.md"),
 	}
 	for _, path := range paths {
 		if err := os.WriteFile(path, []byte("old output"), 0o644); err != nil {
@@ -651,7 +964,10 @@ func TestOutputFilesAreOwnerOnly(t *testing.T) {
 	if err := writeSummaryCSV(paths[1], []TaskResult{{Task: "test", Status: "OK", Message: "done"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeIndexDetailsFromQuickSummary(paths[2], []any{}); err != nil {
+	if err := writeIndexDetailsMarkdown(paths[2], TaskResult{Task: "index_count_compare", Status: "OK", Message: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSummaryMarkdown(paths[3], []TaskResult{{Task: "test", Status: "OK", Message: "done"}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range paths {
@@ -666,14 +982,14 @@ func TestOutputFilesAreOwnerOnly(t *testing.T) {
 }
 
 func TestSanitizeURIRedactsSensitiveQueryParameters(t *testing.T) {
-	input := "mongodb://user:primary-pass@example/admin?tlsCertificateKeyFilePassword=tls-pass&proxyPassword=proxy-pass&authMechanismProperties=SERVICE_NAME%3Amongodb%2CAWS_SESSION_TOKEN%3Daws-pass&applicationName=precutover"
+	input := "mongodb://user:primary-pass@example/admin?tlsCertificateKeyFilePassword=tls-pass&proxyPassword=proxy-pass&authMechanismProperties=SERVICE_NAME%3Amongodb%2CAWS_SESSION_TOKEN%3Daws-pass&applicationName=migration-cutover-readiness-check"
 	got := sanitizeURI(input)
 	for _, secret := range []string{"primary-pass", "tls-pass", "proxy-pass", "aws-pass"} {
 		if strings.Contains(got, secret) {
 			t.Fatalf("secret %q survived sanitization: %s", secret, got)
 		}
 	}
-	for _, marker := range []string{"***:***@", "tlsCertificateKeyFilePassword=%2A%2A%2A", "proxyPassword=%2A%2A%2A", "AWS_SESSION_TOKEN%3D%2A%2A%2A", "applicationName=precutover"} {
+	for _, marker := range []string{"***:***@", "tlsCertificateKeyFilePassword=%2A%2A%2A", "proxyPassword=%2A%2A%2A", "AWS_SESSION_TOKEN%3D%2A%2A%2A", "applicationName=migration-cutover-readiness-check"} {
 		if !strings.Contains(got, marker) {
 			t.Fatalf("expected marker %q in sanitized URI: %s", marker, got)
 		}
@@ -783,7 +1099,7 @@ func TestRunScriptKeepsCredentialsOutOfChildMetadata(t *testing.T) {
 
 	helper := `#!/bin/sh
 printf '%s\n' "$@" > "$CAPTURE_ARGS"
-if [ "${PRECUTOVER_SOURCE_URI+x}" = x ] || [ "${PRECUTOVER_DEST_URI+x}" = x ]; then
+if [ "${MIGRATION_CUTOVER_READINESS_CHECK_SOURCE_URI+x}" = x ] || [ "${MIGRATION_CUTOVER_READINESS_CHECK_DEST_URI+x}" = x ]; then
   printf '%s\n' '{"task":"fake_task","status":"ERROR","message":"URI environment leaked to child"}'
   exit 0
 fi
@@ -859,6 +1175,49 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 	}
 	if !strings.Contains(string(taskInput), `var INDEX_COMPARISON_MODE="strict";`) {
 		t.Fatal("strict index comparison mode was not delivered through stdin")
+	}
+
+	for _, testCase := range []struct {
+		name   string
+		source string
+		dest   string
+	}{
+		{"multi-host", "mongodb://source-user:source-secret@first.example:27017,second.example:27018/application?authSource=admin&tls=true", "mongodb://dest-user:dest-secret@third.example:27017,fourth.example:27018/application?authSource=admin&tls=false"},
+		{"srv", "mongodb+srv://source-user:source-secret@source.example/application?authSource=admin", "mongodb+srv://dest-user:dest-secret@destination.example/application?authSource=admin"},
+		{"ipv6-to-srv", "mongodb://source-user:source-secret@[2001:db8::1]:27017,[2001:db8::2]:27018/application?tls=false", "mongodb+srv://dest-user:dest-secret@destination.example/application"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			result := runScript(logger, helperPath, taskPath, testCase.source, testCase.dest, 0.25, 5*time.Second)
+			if result.Status != "OK" {
+				t.Fatalf("URI delivery failed: %s", result.Status)
+			}
+			input, err := os.ReadFile(taskCapturePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for variable, uri := range map[string]string{"SOURCE_URI": testCase.source, "DEST_URI": testCase.dest} {
+				literal, err := json.Marshal(uri)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Contains(input, []byte("var "+variable+"="+string(literal)+";")) {
+					t.Fatalf("%s was changed before stdin delivery", variable)
+				}
+			}
+			arguments, err := os.ReadFile(argsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, secret := range []string{"source-secret", "dest-secret"} {
+				if bytes.Contains(arguments, []byte(secret)) || bytes.Contains(logs, []byte(secret)) {
+					t.Fatal("credential leaked into child arguments or logs")
+				}
+			}
+		})
 	}
 
 	t.Setenv("FAKE_MONGOSH_FAIL", "1")

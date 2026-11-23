@@ -28,10 +28,11 @@ import (
 )
 
 const appVersion = "0.8.0"
+const appName = "migration-cutover-readiness-check"
 
 const (
-	sourceURIEnv = "PRECUTOVER_SOURCE_URI"
-	destURIEnv   = "PRECUTOVER_DEST_URI"
+	sourceURIEnv = "MIGRATION_CUTOVER_READINESS_CHECK_SOURCE_URI"
+	destURIEnv   = "MIGRATION_CUTOVER_READINESS_CHECK_DEST_URI"
 )
 
 // Task scripts are compiled into the binary so production runs cannot be
@@ -54,8 +55,8 @@ type TaskResult struct {
 	ScriptFile string      `json:"scriptFile,omitempty"`
 }
 type JSONReport struct {
-	PreCutoverVersion string       `json:"preCutoverVersion"`
-	Results           []TaskResult `json:"results"`
+	MigrationCutoverReadinessCheckVersion string       `json:"migrationCutoverReadinessCheckVersion"`
+	Results                               []TaskResult `json:"results"`
 }
 
 // ---------------- Logger (plain text) ----------------
@@ -97,7 +98,7 @@ func openPrivateFile(path string, flags int) (*os.File, error) {
 }
 
 func newTextLogger() (*TextLogger, error) {
-	path := "precutover.log"
+	path := appName + ".log"
 	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
 	if err != nil {
 		return nil, err
@@ -607,7 +608,6 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 			}
 		}
 		if payload != "" {
-			tr.Raw = payload
 			dec := json.NewDecoder(strings.NewReader(payload))
 			dec.UseNumber()
 			if err := dec.Decode(&tr); err != nil {
@@ -617,6 +617,8 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 				}
 				tr = TaskResult{Task: filepath.Base(scriptPath), Status: "ERROR",
 					Message: msg, ScriptFile: filepath.Base(scriptPath), Raw: payload}
+			} else {
+				tr.Raw = ""
 			}
 		} else {
 			snippet := scrubURIs(rawOut)
@@ -686,6 +688,146 @@ func finishCSV(writer *csv.Writer, output io.Closer, writeErr error) error {
 	return errors.Join(writeErr, output.Close())
 }
 
+func markdownCell(value any) string {
+	if value == nil {
+		return ""
+	}
+	return strings.NewReplacer(
+		"&", "&amp;", "<", "&lt;", ">", "&gt;", "|", "&#124;",
+		"\\", "&#92;", "`", "&#96;", "*", "&#42;", "_", "&#95;", "[", "&#91;", "]", "&#93;",
+		"\r\n", "<br>", "\n", "<br>", "\r", "<br>",
+	).Replace(scrubURIs(fmt.Sprint(value)))
+}
+
+func renderSummaryMarkdown(writer io.Writer, results []TaskResult) error {
+	return renderMarkdownReport(writer, results, appName+" Report")
+}
+
+func renderMarkdownReport(writer io.Writer, results []TaskResult, title string) error {
+	var document strings.Builder
+	row := func(cells ...any) {
+		document.WriteString("|")
+		for _, cell := range cells {
+			document.WriteString(" " + markdownCell(cell) + " |")
+		}
+		document.WriteString("\n")
+	}
+	document.WriteString("# " + markdownCell(title) + "\n\n")
+	if len(results) == 0 {
+		document.WriteString("No applicable checks completed; readiness could not be determined.\n\n")
+	}
+	document.WriteString("## Overview\n\n")
+	row("Check", "Result", "Findings")
+	row("---", "---", "---")
+	for _, result := range results {
+		row(strings.ReplaceAll(result.Task, "_", " "), result.Status, result.Message)
+	}
+	for _, result := range results {
+		findings, _ := dig(result.Data, "quickSummary").([]any)
+		switch result.Task {
+		case "chunk_distribution_compare":
+			document.WriteString("\n## Shard Balance\n\n")
+			for _, field := range []string{"balanceNarrative", "guidance"} {
+				if value, ok := dig(result.Data, field).(string); ok && value != "" {
+					document.WriteString(markdownCell(value) + "\n\n")
+				}
+			}
+			if len(findings) == 0 {
+				document.WriteString(markdownCell(result.Message) + "\n")
+				continue
+			}
+			row("Namespace", "Result", "Destination Distribution", "Equal-Share Target Per Shard", "Difference", "Context")
+			row("---", "---", "---", "---", "---", "---")
+			for _, finding := range findings {
+				record, _ := finding.(map[string]any)
+				distribution := []string{}
+				shards, _ := record["shards"].([]any)
+				for _, entry := range shards {
+					shard, _ := entry.(map[string]any)
+					distribution = append(distribution, fmt.Sprintf("%v: %v (%v%% of total)", shard["shard"], shard["amount"], shard["sharePercent"]))
+				}
+				row(record["ns"], record["assessment"], strings.Join(distribution, "\n"), record["targetPerShard"], record["explain"], record["context"])
+			}
+		case "index_count_compare":
+			findings = indexDetailsRows(result.Data)
+			if len(findings) == 0 {
+				continue
+			}
+			document.WriteString("\n## Index Differences\n\nExpected differences remain visible; they do not count as missing or unexpected extra indexes. Recheck with --strict after commit.\n\n")
+			expectedByNamespace := map[string][]string{}
+			expected, _ := dig(result.Data, "expectedDifferences").([]any)
+			for _, entry := range expected {
+				record, _ := entry.(map[string]any)
+				namespace, _ := record["namespace"].(string)
+				changes := []string{}
+				if record["kind"] != "temporaryIndex" {
+					differences, _ := record["differences"].([]any)
+					for _, difference := range differences {
+						option, _ := difference.(map[string]any)
+						changes = append(changes, fmt.Sprintf("%v: %v -> %v", option["option"], option["source"], option["destination"]))
+					}
+				}
+				reason, _ := record["reason"].(string)
+				expectedByNamespace[namespace] = append(expectedByNamespace[namespace], fmt.Sprintf("%v: %s%s", record["destinationIndex"], strings.Join(changes, "; ")+" ", reason))
+			}
+			row("Namespace", "Result", "Source / Destination Index Counts", "Missing on Destination", "Unexpected Extras", "Expected During Migration")
+			row("---", "---", "---", "---", "---", "---")
+			for _, finding := range findings {
+				record, _ := finding.(map[string]any)
+				namespace, _ := record["ns"].(string)
+				indexList := func(countKey, sampleKey, moreKey string) string {
+					names := []string{}
+					entries, _ := record[sampleKey].([]any)
+					for _, name := range entries {
+						names = append(names, fmt.Sprint(name))
+					}
+					text := itoaInt(record[countKey])
+					if len(names) > 0 {
+						text += ": " + strings.Join(names, ", ")
+					}
+					if more := toInt(record[moreKey]); more > 0 {
+						text += fmt.Sprintf(" (+%d more)", more)
+					}
+					return text
+				}
+				notes := strings.Join(expectedByNamespace[namespace], "\n")
+				if notes == "" {
+					parts := []string{}
+					for _, key := range []string{"expectedIndexNames", "expectedReasons"} {
+						entries, _ := record[key].([]any)
+						for _, entry := range entries {
+							parts = append(parts, fmt.Sprint(entry))
+						}
+					}
+					notes = strings.Join(parts, "\n")
+				}
+				if count := toInt(record["expectedDifferenceCount"]); count > 0 {
+					notes = fmt.Sprintf("%d expected difference(s)\n%s", count, notes)
+				}
+				if strings.HasPrefix(namespace, "__mdb_internal_atlas.") {
+					notes = "Atlas service metadata, not a temporary mongosync index. It is not removed during commit."
+				}
+				row(namespace, record["assessment"], fmt.Sprintf("%s / %s", itoaInt(record["sourceCount"]), itoaInt(record["destinationCount"])), indexList("missingCount", "missingSample", "moreMissing"), indexList("extraCount", "extraSample", "moreExtra"), notes)
+			}
+		}
+	}
+	document.WriteString("\nThis report does not authorize application cutover. Confirm migration completion and verification before directing traffic to the destination.\n")
+	written, err := io.WriteString(writer, document.String())
+	if err == nil && written != document.Len() {
+		err = io.ErrShortWrite
+	}
+	return err
+}
+
+func writeSummaryMarkdown(path string, results []TaskResult) (err error) {
+	output, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, output.Close()) }()
+	return renderSummaryMarkdown(output, results)
+}
+
 func writeSummaryCSV(path string, results []TaskResult) (err error) {
 	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
@@ -704,7 +846,7 @@ func writeSummaryCSV(path string, results []TaskResult) (err error) {
 	return nil
 }
 
-func maybeWriteIndexDetailsCSV(path string, results []TaskResult) (bool, error) {
+func maybeWriteIndexDetailsMarkdown(path string, results []TaskResult) (bool, error) {
 	var idx *TaskResult
 	for i := range results {
 		if results[i].Task == "index_count_compare" {
@@ -717,128 +859,50 @@ func maybeWriteIndexDetailsCSV(path string, results []TaskResult) (bool, error) 
 	}
 	totalMissing := toInt(dig(idx.Data, "summary", "totalMissingIndexes"))
 	totalExtra := toInt(dig(idx.Data, "summary", "totalExtraIndexesOnDestination"))
-	if strings.ToUpper(idx.Status) == "OK" || (totalMissing == 0 && totalExtra == 0) {
+	totalExpected := toInt(dig(idx.Data, "summary", "expectedMongosyncDifferences"))
+	if totalExpected == 0 && (strings.ToUpper(idx.Status) == "OK" || (totalMissing == 0 && totalExtra == 0)) {
 		return false, nil
 	}
-	if pn, ok := dig(idx.Data, "perNamespace").(map[string]any); ok && len(pn) > 0 {
-		return true, writeIndexDetailsFromPerNamespace(path, pn)
-	}
-	if qs, ok := dig(idx.Data, "quickSummary").([]any); ok && len(qs) > 0 {
-		return true, writeIndexDetailsFromQuickSummary(path, qs)
+	if len(indexDetailsRows(idx.Data)) > 0 {
+		return true, writeIndexDetailsMarkdown(path, *idx)
 	}
 	return false, nil
 }
 
-func writeIndexDetailsFromPerNamespace(path string, perNs map[string]any) (err error) {
-	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
-	if err != nil {
-		return err
-	}
-	w := csv.NewWriter(f)
-	defer func() { err = finishCSV(w, f, err) }()
-	if err := w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"}); err != nil {
-		return err
+func indexDetailsRows(data any) []any {
+	perNs, _ := dig(data, "perNamespace").(map[string]any)
+	if len(perNs) == 0 {
+		quick, _ := dig(data, "quickSummary").([]any)
+		return quick
 	}
 	keys := make([]string, 0, len(perNs))
-	for k := range perNs {
-		keys = append(keys, k)
+	for namespace := range perNs {
+		keys = append(keys, namespace)
 	}
 	sort.Strings(keys)
-	for _, ns := range keys {
-		rec, _ := perNs[ns].(map[string]any)
-		missingNames := []string{}
-		if arr, ok := rec["missingOnDestination"].([]any); ok {
-			for _, v := range arr {
-				if s, ok := v.(string); ok {
-					missingNames = append(missingNames, s)
-				}
-			}
+	rows := make([]any, 0, len(keys))
+	for _, namespace := range keys {
+		record, _ := perNs[namespace].(map[string]any)
+		row := map[string]any{"ns": namespace}
+		for key, value := range record {
+			row[key] = value
 		}
-		extraNames := []string{}
-		if arr, ok := rec["extraOnDestination"].([]any); ok {
-			for _, v := range arr {
-				if s, ok := v.(string); ok {
-					extraNames = append(extraNames, s)
-				}
-			}
-		}
-		missingCount := len(missingNames)
-		sampleEnd := missingCount
-		if sampleEnd > 5 {
-			sampleEnd = 5
-		}
-		missingSample := strings.Join(missingNames[:sampleEnd], " | ")
-		more := 0
-		if missingCount > sampleEnd {
-			more = missingCount - sampleEnd
-		}
-		extraCount := len(extraNames)
-		extraSampleEnd := extraCount
-		if extraSampleEnd > 5 {
-			extraSampleEnd = 5
-		}
-		extraSample := strings.Join(extraNames[:extraSampleEnd], " | ")
-		moreExtra := 0
-		if extraCount > extraSampleEnd {
-			moreExtra = extraCount - extraSampleEnd
-		}
-		if err := w.Write([]string{
-			ns,
-			itoaInt(rec["sourceCount"]),
-			itoaInt(rec["destinationCount"]),
-			fmt.Sprintf("%d", missingCount),
-			missingSample,
-			fmt.Sprintf("%d", more),
-			fmt.Sprintf("%d", extraCount),
-			extraSample,
-			fmt.Sprintf("%d", moreExtra),
-		}); err != nil {
-			return err
-		}
+		missing, _ := record["missingOnDestination"].([]any)
+		extra, _ := record["extraOnDestination"].([]any)
+		row["missingCount"], row["missingSample"], row["moreMissing"] = len(missing), missing, 0
+		row["extraCount"], row["extraSample"], row["moreExtra"] = len(extra), extra, 0
+		rows = append(rows, row)
 	}
-	return nil
+	return rows
 }
 
-func writeIndexDetailsFromQuickSummary(path string, quick []any) (err error) {
-	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
+func writeIndexDetailsMarkdown(path string, result TaskResult) (err error) {
+	output, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	w := csv.NewWriter(f)
-	defer func() { err = finishCSV(w, f, err) }()
-	if err := w.Write([]string{"namespace", "sourceIndexCount", "destinationIndexCount", "missingOnDestinationCount", "missingOnDestinationSample", "moreMissingOnDestination", "extraOnDestinationCount", "extraOnDestinationSample", "moreExtraOnDestination"}); err != nil {
-		return err
-	}
-	for _, row := range quick {
-		m, _ := row.(map[string]any)
-		ns, _ := m["ns"].(string)
-		missingCount := itoaInt(m["missingCount"])
-		moreMissing := itoaInt(m["moreMissing"])
-		missingSampleVals := []string{}
-		if arr, ok := m["missingSample"].([]any); ok {
-			for _, x := range arr {
-				if s, ok := x.(string); ok {
-					missingSampleVals = append(missingSampleVals, s)
-				}
-			}
-		}
-		extraCount := itoaInt(m["extraCount"])
-		moreExtra := itoaInt(m["moreExtra"])
-		extraSampleVals := []string{}
-		if arr, ok := m["extraSample"].([]any); ok {
-			for _, x := range arr {
-				if s, ok := x.(string); ok {
-					extraSampleVals = append(extraSampleVals, s)
-				}
-			}
-		}
-		missingSample := strings.Join(missingSampleVals, " | ")
-		extraSample := strings.Join(extraSampleVals, " | ")
-		if err := w.Write([]string{ns, itoaInt(m["sourceCount"]), itoaInt(m["destinationCount"]), missingCount, missingSample, moreMissing, extraCount, extraSample, moreExtra}); err != nil {
-			return err
-		}
-	}
-	return nil
+	defer func() { err = errors.Join(err, output.Close()) }()
+	return renderMarkdownReport(output, []TaskResult{result}, "Index Details")
 }
 
 // --------------- Verdict + filtering ----------------
@@ -871,7 +935,7 @@ func resultsExitCode(results []TaskResult) int {
 	return exitCode
 }
 
-func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvPath string, hasIndexDetails bool) {
+func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvPath, summaryPath string, hasIndexDetails bool) {
 	total := len(results)
 	var warnCnt, errCnt int
 	var notOK []TaskResult
@@ -905,8 +969,14 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 			fmt.Fprintf(writer, "\n All %d applicable checks passed. Confirm migration completion before cutover.\n", total)
 		}
 		fmt.Fprintf(writer, "   JSON: %s\n", jsonHint)
+		if summaryPath != "" {
+			fmt.Fprintf(writer, "   Markdown: %s\n", summaryPath)
+		}
 		if csvPath != "" {
 			fmt.Fprintf(writer, "   CSV : %s\n", csvHint)
+		}
+		if hasIndexDetails {
+			fmt.Fprintln(writer, "   Index MD: index_details.md")
 		}
 		return
 	}
@@ -915,11 +985,14 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 		fmt.Fprintf(writer, "   - %s — %s: %s\n", r.Task, strings.ToUpper(r.Status), strings.TrimSpace(r.Message))
 	}
 	fmt.Fprintf(writer, "\nSee details:\n   JSON report : %s\n", jsonHint)
+	if summaryPath != "" {
+		fmt.Fprintf(writer, "   Summary MD  : %s\n", summaryPath)
+	}
 	if csvPath != "" {
 		fmt.Fprintf(writer, "   Summary CSV : %s\n", csvHint)
 	}
 	if hasIndexDetails {
-		fmt.Fprintf(writer, "   Index CSV   : index_details.csv\n")
+		fmt.Fprintln(writer, "   Index MD    : index_details.md")
 	}
 }
 
@@ -930,14 +1003,15 @@ func main() {
 }
 
 func run() int {
-	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use PRECUTOVER_SOURCE_URI)")
-	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use PRECUTOVER_DEST_URI)")
+	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use "+sourceURIEnv+")")
+	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use "+destURIEnv+")")
 	mongoshPathFlag := flag.String("mongosh-path", "mongosh", "Path or PATH name of the mongosh executable")
 	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
 	strict := flag.Bool("strict", false, "Disable pre-cutover index allowances and require exact index attributes; use after cutover")
 	noProgress := flag.Bool("no-progress", false, "Disable live task progress on stderr")
-	csvOut := flag.String("csv-out", "", "Write a summary CSV to this file (customer-friendly)")
+	summaryOut := flag.String("summary-out", "", "Write a Markdown report with per-namespace details to this file (e.g. summary.md)")
+	csvOut := flag.String("csv-out", "", "Write the legacy summary CSV; prefer --summary-out for Markdown details")
 	execTimeout := flag.Duration("exec-timeout", 5*time.Minute, "Per-script execution timeout (e.g. 30s, 2m, 10m). 0 disables the timeout. When unset, per-script defaults apply for known catalog-heavy checks.")
 	flag.Parse()
 	if flag.NArg() != 0 {
@@ -992,9 +1066,9 @@ func run() int {
 	defer logger.Close()
 
 	fmt.Fprintf(os.Stderr, "Logging to %s\n", logger.Path)
-	logger.Info("starting precutover", map[string]any{
+	logger.Info("starting "+appName, map[string]any{
 		"version": appVersion, "taskSource": "embedded", "warnThreshold": *warnThreshold, "indexMode": indexMode,
-		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "logFile": logger.Path,
+		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "summaryOut": firstNonEmpty(*summaryOut, "(none)"), "logFile": logger.Path,
 	})
 	logger.Debug("uri inputs", map[string]any{"source": sourceURIMethod, "destination": destURIMethod})
 
@@ -1041,7 +1115,7 @@ func run() int {
 	// Drop SKIP tasks everywhere
 	results = filterOutSkip(results)
 
-	report := JSONReport{PreCutoverVersion: appVersion, Results: results}
+	report := JSONReport{MigrationCutoverReadinessCheckVersion: appVersion, Results: results}
 
 	if err := writeJSON(*outFile, report); err != nil {
 		logger.Error("write json failed", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)"), "error": err.Error()})
@@ -1049,6 +1123,15 @@ func run() int {
 		return 1
 	}
 	logger.Info("wrote json", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)")})
+
+	if *summaryOut != "" {
+		if err := writeSummaryMarkdown(*summaryOut, results); err != nil {
+			logger.Error("write summary markdown failed", map[string]any{"path": *summaryOut, "error": err.Error()})
+			fmt.Fprintln(os.Stderr, err.Error())
+			return 1
+		}
+		logger.Info("wrote summary markdown", map[string]any{"path": *summaryOut})
+	}
 
 	if *csvOut != "" {
 		if err := writeSummaryCSV(*csvOut, results); err != nil {
@@ -1060,16 +1143,16 @@ func run() int {
 	}
 
 	wroteIndex := false
-	if wrote, err := maybeWriteIndexDetailsCSV("index_details.csv", results); err != nil {
-		logger.Error("write index details csv failed", map[string]any{"error": err.Error()})
+	if wrote, err := maybeWriteIndexDetailsMarkdown("index_details.md", results); err != nil {
+		logger.Error("write index details markdown failed", map[string]any{"error": err.Error()})
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	} else if wrote {
 		wroteIndex = true
-		logger.Info("wrote index details csv", map[string]any{"path": "index_details.csv"})
+		logger.Info("wrote index details markdown", map[string]any{"path": "index_details.md"})
 	}
 
-	printTerminalSummary(os.Stderr, results, *outFile, *csvOut, wroteIndex)
+	printTerminalSummary(os.Stderr, results, *outFile, *csvOut, *summaryOut, wroteIndex)
 	logger.Info("printed terminal verdict", nil)
 	logger.Info("done", nil)
 	return resultsExitCode(results)

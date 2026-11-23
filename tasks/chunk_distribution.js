@@ -6,9 +6,7 @@
 //
 // Tuning knobs (same defaults you had):
 if (typeof EXCLUDE_SYSTEM === "undefined") var EXCLUDE_SYSTEM = true; // hide config/admin/local.*
-if (typeof VERBOSITY === "undefined") var VERBOSITY = "impacted";    // "summary" | "impacted" | "full"
-if (typeof MAX_NS_SUMMARY === "undefined") var MAX_NS_SUMMARY = 12;
-if (typeof MAX_SHARDS_PER_NS === "undefined") var MAX_SHARDS_PER_NS = 6;
+if (typeof VERBOSITY === "undefined") var VERBOSITY = "summary";    // "summary" | "impacted" | "full"
 if (typeof MIN_CHUNKS_FACTOR === "undefined") var MIN_CHUNKS_FACTOR = 1.0;
 if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
 
@@ -97,7 +95,7 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
       if (!stats.shards || typeof stats.shards !== "object" || Array.isArray(stats.shards) || Object.keys(stats.shards).length === 0) {
         return { __error: "collStats did not return per-shard sizes" };
       }
-      const per = {}; let total = 0;
+      const per = {}; let total = 0, totalDocuments = 0, countsAvailable = true;
       for (const shard of Object.keys(stats.shards)) {
         const shardStats = stats.shards[shard];
         if (!shardStats || typeof shardStats.size !== "number" || !Number.isFinite(shardStats.size) || shardStats.size < 0) {
@@ -105,8 +103,11 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
         }
         per[shard] = { bytes: shardStats.size };
         total += shardStats.size;
+        if (Number.isSafeInteger(shardStats.count) && shardStats.count >= 0 &&
+          (shardStats.count === 0) === (shardStats.size === 0)) totalDocuments += shardStats.count;
+        else countsAvailable = false;
       }
-      return { perShard: per, total };
+      return { perShard: per, total, totalDocuments: countsAvailable ? totalDocuments : null };
     } catch (e) { return { __error: e.message || String(e) }; }
   }
 
@@ -260,7 +261,7 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
 
   const perNamespaceAll = {};
   const errors = [];
-  let impacted = 0, insufficient = 0;
+  let impacted = 0, insufficient = 0, expectedSingleDocumentNamespaces = 0;
 
   function recordFailure(ns, command, message) {
     errors.push({ ns, command, message });
@@ -275,11 +276,12 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
 
     // Destination data-size distribution (primary verdict on 6.0+, where the balancer
     // moves data to equalize bytes per shard rather than chunk counts).
-    let dataRes = null, dsTotal = 0;
+    let dataRes = null, dsTotal = 0, reportedDocuments = null;
     if (dstUseDataSize) {
       const ds = getDataSizeByShard(dstConn, meta.ns);
       if (isErr(ds)) { recordFailure(meta.ns, "collStats", ds.__error); return; }
       dsTotal = ds.total;
+      reportedDocuments = ds.totalDocuments;
       dataRes = assessDataSizeBalance(shardIdsDst, ds.perShard || {}, ds.total || 0, WARN_THRESHOLD);
     }
 
@@ -327,6 +329,13 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
       worstShard: primary.worstShard || null,
       explain: primaryExplain
     };
+    if (reportedDocuments !== null) rec.reportedDocuments = reportedDocuments;
+    if (usingDataSize && rec.assessment === "IMBALANCED" && reportedDocuments === 1 && !rec.hasJumbo &&
+        Object.values(dataRes.perShard).filter(shard => shard.bytes > 0).length === 1) {
+      rec.assessment = "EXPECTED";
+      rec.explain = "Expected placement on one shard for one reported document; no balancing action is required.";
+      expectedSingleDocumentNamespaces++;
+    }
 
     if (usingDataSize) {
       rec.dataSize = {
@@ -335,7 +344,7 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
         idealBytesPerShard: dataRes.ideal,
         worstDeviationFraction: dataRes.worstDeviation,
         worstShard: dataRes.worstShard || null,
-        explain: dataExplain
+        explain: rec.assessment === "EXPECTED" ? rec.explain : dataExplain
       };
       // Keep the chunk-count view as a secondary read-out for context.
       rec.chunkDistribution = {
@@ -358,23 +367,55 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
     perNamespaceAll[meta.ns] = rec;
   });
 
-  // quick summary: only impacted namespaces
   const impactedEntries = Object.entries(perNamespaceAll)
-    .filter(([, rec]) => rec.assessment === "IMBALANCED" || rec.hasJumbo)
+    .filter(([, rec]) => isErr(rec) || rec.assessment === "INSUFFICIENT_CHUNKS" || rec.assessment === "IMBALANCED" || rec.assessment === "EXPECTED" || rec.hasJumbo)
     .map(([ns, rec]) => {
-      const sev = (rec.hasJumbo ? 2 : 0) + rec.worstDeviationFraction;
+      const sev = isErr(rec) ? 4 : rec.assessment === "INSUFFICIENT_CHUNKS" ? 3 : rec.assessment === "EXPECTED" ? -1 : (rec.hasJumbo ? 2 : 0) + rec.worstDeviationFraction;
       return [ns, rec, sev];
     })
     .sort((a,b) => b[2] - a[2])
-    .slice(0, MAX_NS_SUMMARY)
-    .map(([ns, rec]) => ({
-      ns,
-      totals: rec.totals,
-      ideal: rec.idealChunksPerShard,
-      worstDeviationFraction: rec.worstDeviationFraction,
-      worstShard: rec.worstShard,
-      hasJumbo: rec.hasJumbo
-    }));
+    .map(([ns, rec]) => {
+      if (isErr(rec)) return { ns, assessment: "ERROR", explain: rec.__error };
+      const bySize = rec.balanceBy === "dataSize";
+      const measurements = bySize ? rec.dataSize.perShard : rec.perShard;
+      const total = bySize ? rec.dataSize.totalBytes : rec.totals.totalChunks;
+      const target = bySize ? rec.dataSize.idealBytesPerShard : rec.idealChunksPerShard;
+      const context = [];
+      if (ns.startsWith("__mdb_internal_")) context.push("Internal service metadata, not an application collection. Do not modify it to change its distribution.");
+      if (rec.reportedDocuments === 1) context.push("Only one document is reported. A document cannot be split across shards, so an equal split is not possible.");
+      if (rec.assessment === "EXPECTED") context.push("This placement is expected; no balancing action is required.");
+      if (rec.assessment === "INSUFFICIENT_CHUNKS") context.push("There are too few chunks for a meaningful balance assessment.");
+      if (rec.hasJumbo) context.push("Jumbo chunks are present and need review.");
+      const shards = Object.keys(measurements).sort().map(shard => {
+        const amount = bySize ? measurements[shard].bytes : measurements[shard].chunks;
+        return {
+          shard,
+          amount: bySize ? fmtBytes(amount) : amount + " chunks",
+          ...(bySize ? { bytes: amount } : {}),
+          sharePercent: total > 0 ? Number((amount / total * 100).toFixed(1)) : 0,
+          chunks: rec.perShard[shard] ? rec.perShard[shard].chunks : 0
+        };
+      });
+      const maxDeviationPercent = Number((rec.worstDeviationFraction * 100).toFixed(1));
+      const targetPerShard = bySize ? fmtBytes(target) : Number(target.toFixed(1)) + " chunks";
+      return {
+        ns,
+        assessment: rec.assessment,
+        balanceBy: rec.balanceBy,
+        total: bySize ? fmtBytes(total) : total + " chunks",
+        ...(bySize ? { totalBytes: total } : {}),
+        ...(rec.reportedDocuments !== undefined ? { reportedDocuments: rec.reportedDocuments } : {}),
+        targetPerShard,
+        thresholdPercent: WARN_THRESHOLD * 100,
+        maxDeviationPercent,
+        shards,
+        hasJumbo: rec.hasJumbo,
+        explain: rec.assessment === "EXPECTED"
+          ? `Equal-share deviation: ${maxDeviationPercent}% (informational for this single-document collection, not a balance warning).`
+          : rec.assessment === "INSUFFICIENT_CHUNKS" ? rec.explain : `Largest deviation from the equal-share target: ${maxDeviationPercent}% (limit ${humanPct(WARN_THRESHOLD)}).`,
+        context: context.join(" ")
+      };
+    });
 
   // choose verbosity
   let perNamespaceOut = {};
@@ -382,7 +423,7 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
     perNamespaceOut = perNamespaceAll;
   } else if (VERBOSITY === "impacted") {
     for (const [ns, rec] of Object.entries(perNamespaceAll)) {
-      if (isErr(rec) || rec.assessment === "INSUFFICIENT_CHUNKS" || rec.assessment === "IMBALANCED" || rec.hasJumbo) perNamespaceOut[ns] = rec;
+      if (isErr(rec) || rec.assessment === "INSUFFICIENT_CHUNKS" || rec.assessment === "IMBALANCED" || rec.assessment === "EXPECTED" || rec.hasJumbo) perNamespaceOut[ns] = rec;
     }
   } else {
     perNamespaceOut = {};
@@ -398,12 +439,15 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
     message = "No sharded collections found on destination (system namespaces excluded). Nothing to assess.";
   } else if (impacted > 0 || insufficient > 0) {
     status = "WARN";
-    message = impacted > 0 ? `Imbalance detected on ${impacted} namespace(s) (threshold ${(WARN_THRESHOLD*100).toFixed(0)}%).` : "";
+    message = impacted > 0 ? `${impacted} collection(s) need review for uneven ${dstUseDataSize ? "data size" : "chunk counts"} or jumbo chunks (equal-share deviation limit ${humanPct(WARN_THRESHOLD)}). See data.quickSummary for locations and measurements.` : "";
     if (insufficient > 0) message += `${message ? " " : ""}Too few chunks to assess ${insufficient} namespace(s).`;
   } else {
     status = "OK";
-    message = "All evaluated sharded collections are evenly balanced (within threshold).";
+    message = expectedSingleDocumentNamespaces > 0
+      ? "No unexpected shard-balance issues found."
+      : "All evaluated sharded collections are evenly balanced (within threshold).";
   }
+  if (expectedSingleDocumentNamespaces > 0) message += ` ${expectedSingleDocumentNamespaces} single-document collection(s) have expected placement on one shard; no balancing action is required for them. Measurements remain in data.quickSummary.`;
 
   const out = {
     task: "chunk_distribution_compare",
@@ -417,20 +461,20 @@ if (typeof WARN_THRESHOLD === "undefined") var WARN_THRESHOLD = 0.25;
         sourceBalancesBy: srcVersion ? (srcUseDataSize ? "dataSize" : "chunkCount") : null
       },
       balanceNarrative: dstUseDataSize
-        ? "On MongoDB 6.0+ the balancer equalizes data size per shard, not chunk count. For each collection we read collStats (per-shard bytes), compute an even target (total bytes ÷ shards), and warn if any shard exceeds the threshold deviation from that target. Chunk counts are kept as a secondary read-out and can legitimately be uneven while bytes are balanced. If available, the source's chunk and data-size spread are included for side-by-side context."
-        : "On MongoDB pre-6.0 the balancer equalizes chunk count per shard. For each collection we read config.chunks, compute an even target (total chunks ÷ shards), and warn if any shard's count is too far above or below the target. If available, the source's spread is included for side-by-side context.",
+        ? "Compares destination data sizes against an equal share on each shard, not against the source. Deviation is relative to that target, not a percentage of missing data. Chunk counts are informational. This is a placement check, not proof of missing data or MongoDB balancer compliance."
+        : "Compares destination chunk counts against an equal share on each shard, not against the source. Deviation is measured relative to that equal-share target. This is a placement check, not proof of missing data.",
+      guidance: "Do not move chunks or enable balancing while mongosync is running. Review application placement after commit and canWrite: true; do not rebalance internal service metadata manually.",
       summary: {
         namespacesChecked: colsDst.length,
         namespacesAssessed: colsDst.length - errors.length - insufficient,
         failedNamespaces: errors.length,
         impactedNamespaces: impacted,
+        expectedSingleDocumentNamespaces,
         insufficientForAssessment: insufficient,
         totalShards: shardIdsDst.length,
         thresholdFraction: WARN_THRESHOLD,
         minChunksFactor: MIN_CHUNKS_FACTOR,
         verbosity: VERBOSITY,
-        maxNsInSummary: MAX_NS_SUMMARY,
-        maxShardsPerNsInSummary: MAX_SHARDS_PER_NS,
         balanceMetric: dstUseDataSize ? "dataSize" : "chunkCount"
       },
       errors,

@@ -11,6 +11,7 @@ const ttlIndex = { name: "ts_1", key: { ts: 1 }, expireAfterSeconds: 86400 };
 const relaxedTTL = { ...ttlIndex, expireAfterSeconds: 2147483647 };
 const hiddenIndex = { name: "account_1", key: { account: 1 }, hidden: true };
 const visibleIndex = { name: "account_1", key: { account: 1 } };
+const dummyIndex = { name: "_mongosync_dummy_shard_key_index", key: { email: 1, _id: 1, c2c_key_reserved: 1 } };
 
 function compare(options = {}) {
   const catalogs = {
@@ -27,7 +28,7 @@ function compare(options = {}) {
         getDB(databaseName) {
           return {
             runCommand(command) {
-              if (!command.listDatabases) return { ok: 1, setName: "rs0" };
+              if (!command.listDatabases) return options.sharded ? { ok: 1, msg: "isdbgrid" } : { ok: 1, setName: "rs0" };
               return { ok: 1, databases: ["admin", "config", "local", ...Object.keys(catalogs[side])].map(name => ({ name })) };
             },
             getCollectionInfos() {
@@ -80,6 +81,76 @@ test("multiple temporary changes on the same index are recorded together", () =>
   const result = compare({ mode: "mongosync-precommit", source, destination });
   assert.equal(result.status, "OK");
   assert.equal(result.data.expectedDifferences[0].differences.length, 3);
+});
+
+test("dummy shard-key indexes remain visible as expected before commit", () => {
+  const result = compare({ sharded: true, source: [uniqueIndex], destination: [plainIndex, dummyIndex] });
+  assert.equal(result.status, "OK");
+  assert.equal(result.data.summary.totalSourceIndexes, 1);
+  assert.equal(result.data.summary.totalDestinationIndexes, 2);
+  assert.equal(result.data.summary.totalExtraIndexesOnDestination, 0);
+  assert.equal(result.data.summary.impactedNamespaces, 0);
+  assert.equal(result.data.summary.expectedMongosyncDifferences, 2);
+  assert.equal(result.data.summary.expectedTemporaryIndexesOnDestination, 1);
+  const expected = result.data.expectedDifferences.find(entry => entry.kind === "temporaryIndex");
+  assert.equal(expected.destinationIndex, dummyIndex.name);
+  assert.equal(expected.sourceIndex, null);
+  assert.deepEqual(expected.differences, [{ option: "presence", source: false, destination: true }]);
+  assert.match(expected.reason, /drops it during commit/);
+  assert.match(result.message, /1 temporary mongosync shard-key index/);
+  const summary = result.data.quickSummary[0];
+  assert.equal(summary.assessment, "EXPECTED");
+  assert.equal(summary.expectedDifferenceCount, 2);
+  assert.deepEqual(summary.expectedIndexNames, [dummyIndex.name, plainIndex.name]);
+  assert.equal(summary.extraCount, 0);
+  assert.match(summary.expectedReasons.join(" "), /Do not drop it manually/);
+});
+
+test("dummy indexes supporting an _id shard key are recognized", () => {
+  const primaryIndex = { name: "_id_", key: { _id: 1 } };
+  const destination = [primaryIndex, { ...dummyIndex, key: { _id: 1, c2c_key_reserved: 1 } }];
+  const result = compare({ sharded: true, source: [primaryIndex], destination });
+  assert.equal(result.status, "OK");
+  assert.equal(result.data.summary.expectedTemporaryIndexesOnDestination, 1);
+});
+
+test("strict mode warns when a dummy index remains after commit", () => {
+  const result = compare({ sharded: true, mode: "strict", source: [plainIndex], destination: [plainIndex, dummyIndex] });
+  assert.equal(result.status, "WARN");
+  assert.equal(result.data.summary.totalExtraIndexesOnDestination, 1);
+  assert.equal(result.data.summary.expectedTemporaryIndexesOnDestination, 0);
+  assert.deepEqual(result.data.expectedDifferences, []);
+  assert.equal(result.data.quickSummary[0].assessment, "WARN");
+});
+
+test("recognition of dummy indexes does not mask missing or unexpected application indexes", () => {
+  let result = compare({ sharded: true, source: [plainIndex], destination: [dummyIndex] });
+  assert.equal(result.status, "WARN");
+  assert.equal(result.data.summary.totalMissingIndexes, 1);
+  assert.equal(result.data.summary.expectedTemporaryIndexesOnDestination, 1);
+  result = compare({ sharded: true, source: [plainIndex], destination: [plainIndex, dummyIndex, visibleIndex] });
+  assert.equal(result.status, "WARN");
+  assert.equal(result.data.summary.totalExtraIndexesOnDestination, 1);
+  assert.equal(result.data.summary.expectedTemporaryIndexesOnDestination, 1);
+  assert.equal(result.data.quickSummary[0].assessment, "WARN");
+});
+
+test("unrecognized dummy names, definitions, topologies, or namespaces remain warnings", () => {
+  const cases = [
+    { destination: [plainIndex, { ...dummyIndex, name: dummyIndex.name + "_custom" }] },
+    { destination: [plainIndex, { ...dummyIndex, key: { email: -1, _id: 1, c2c_key_reserved: 1 } }] },
+    { destination: [plainIndex, { ...dummyIndex, key: { email: 1, _id: 1 } }] },
+    { destination: [plainIndex, { ...dummyIndex, unique: true }] },
+    { destination: [plainIndex, { ...dummyIndex, sparse: true }] },
+    { sharded: false },
+    { source: [] },
+    { source: [{ ...plainIndex, name: dummyIndex.name }], destination: [dummyIndex] }
+  ];
+  for (const options of cases) {
+    const result = compare({ sharded: true, source: [plainIndex], destination: [plainIndex, dummyIndex], ...options });
+    assert.equal(result.status, "WARN");
+    assert.deepEqual(result.data.expectedDifferences, []);
+  }
 });
 
 test("finalized indexes match in both modes", () => {

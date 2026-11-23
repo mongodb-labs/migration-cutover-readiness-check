@@ -1,4 +1,4 @@
-module example.com/precutover
+module example.com/migration-cutover-readiness-check
 
 go 1.26.11
 
