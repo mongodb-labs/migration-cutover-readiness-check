@@ -484,37 +484,144 @@ exit "${FAKE_EXIT_CODE:-0}"
 			}
 		})
 	}
-	t.Run("index-markdown", func(t *testing.T) {
+	for _, testCase := range []struct {
+		name     string
+		out      string
+		status   string
+		wantExit int
+	}{
+		{"default", "", "OK", 0},
+		{"relative", "relative", "OK", 0},
+		{"absolute", "absolute", "OK", 0},
+		{"warning", "relative", "WARN", 3},
+	} {
+		t.Run("output-directory/"+testCase.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			otherDir := t.TempDir()
+			outputDir := runDir
+			reportName := appName + "_report.json"
+			args := []string{"--mongosh-path", helperPath, "--no-progress",
+				"--summary-out", filepath.Join(otherDir, "summary.md"),
+				"--csv-out", filepath.Join("elsewhere", "summary.csv")}
+			if testCase.out != "" {
+				outputDir = filepath.Join(runDir, "reports with spaces")
+				if err := os.Mkdir(outputDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				reportName = "custom.json"
+				outPath := filepath.Join("reports with spaces", reportName)
+				if testCase.out == "absolute" {
+					outPath = filepath.Join(outputDir, reportName)
+				}
+				args = append(args, "--out", outPath)
+			}
+			csvPath := filepath.Join(runDir, "index_details.csv")
+			const previousCSV = "existing CSV report\n"
+			if err := os.WriteFile(csvPath, []byte(previousCSV), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(TaskResult{Task: "index_count_compare", Status: testCase.status, Message: "Expected migration differences.", Data: map[string]any{
+				"summary": map[string]any{"expectedMongosyncDifferences": 1},
+				"quickSummary": []any{map[string]any{
+					"ns": "application.orders", "assessment": "EXPECTED", "sourceCount": 1, "destinationCount": 2,
+					"expectedDifferenceCount": 1, "expectedIndexNames": []any{"_mongosync_dummy_shard_key_index"},
+					"expectedReasons": []any{"Removed during commit. Do not drop manually."},
+				}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			command := exec.Command(binaryPath, args...)
+			command.Dir = runDir
+			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_RESULT="+string(payload), "FAKE_EXIT_CODE=0")
+			var stderr bytes.Buffer
+			command.Stderr = &stderr
+			stdout, err := command.Output()
+			if err != nil {
+				if _, ok := err.(*exec.ExitError); !ok {
+					t.Fatalf("execute CLI: %v", err)
+				}
+			}
+			if command.ProcessState.ExitCode() != testCase.wantExit || len(stdout) != 0 {
+				t.Fatalf("exit = %d, want %d; stdout bytes = %d; stderr = %s", command.ProcessState.ExitCode(), testCase.wantExit, len(stdout), stderr.String())
+			}
+			for _, name := range []string{reportName, "summary.md", "summary.csv", "index_details.md", appName + ".log"} {
+				outputPath := filepath.Join(outputDir, name)
+				info, err := os.Stat(outputPath)
+				if err != nil || info.Mode().Perm() != privateFileMode {
+					t.Fatalf("missing or non-private output %s: %v", outputPath, err)
+				}
+				displayPath := outputPath
+				if testCase.out != "absolute" {
+					displayPath, err = filepath.Rel(runDir, outputPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !strings.Contains(stderr.String(), displayPath) {
+					t.Fatalf("output path %q was not linked: %s", displayPath, stderr.String())
+				}
+				if outputDir != runDir {
+					if _, err := os.Stat(filepath.Join(runDir, name)); !os.IsNotExist(err) {
+						t.Fatalf("output %s escaped the selected directory: %v", name, err)
+					}
+				}
+			}
+			if _, err := os.Stat(filepath.Join(otherDir, "summary.md")); !os.IsNotExist(err) {
+				t.Fatalf("explicit summary directory was not replaced: %v", err)
+			}
+			contents, err := os.ReadFile(filepath.Join(outputDir, "index_details.md"))
+			if err != nil || !bytes.HasPrefix(contents, []byte("# Index Details\n")) || !bytes.Contains(contents, []byte("| application.orders | EXPECTED | 1 / 2 |")) {
+				t.Fatalf("automatic index Markdown report is incorrect: %v\n%s", err, contents)
+			}
+			if contents, err := os.ReadFile(csvPath); err != nil || string(contents) != previousCSV {
+				t.Fatalf("existing CSV report was changed: %v", err)
+			}
+		})
+	}
+	for _, testCase := range []struct {
+		name string
+		args []string
+	}{
+		{"json-summary", []string{"--out", "report.json", "--summary-out", "elsewhere/report.json"}},
+		{"json-index", []string{"--out", "index_details.md"}},
+		{"json-log", []string{"--out", appName + ".log"}},
+		{"summary-csv-case", []string{"--summary-out", "first/shared.md", "--csv-out", "second/SHARED.md"}},
+		{"summary-index", []string{"--summary-out", "elsewhere/index_details.md"}},
+		{"csv-log", []string{"--csv-out", "elsewhere/" + appName + ".log"}},
+	} {
+		t.Run("output-collision/"+testCase.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			previousFiles := []string{"report.json", "index_details.md", appName + "_report.json", appName + ".log", "shared.md"}
+			for _, name := range previousFiles {
+				if err := os.WriteFile(filepath.Join(runDir, name), []byte("previous output\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := exec.Command(binaryPath, append([]string{"--mongosh-path", helperPath, "--no-progress"}, testCase.args...)...)
+			command.Dir = runDir
+			output, err := command.CombinedOutput()
+			if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 2 || !bytes.Contains(output, []byte("output filenames must be distinct")) {
+				t.Fatalf("collision was not rejected as invalid input: %v\n%s", err, output)
+			}
+			for _, name := range previousFiles {
+				if contents, err := os.ReadFile(filepath.Join(runDir, name)); err != nil || string(contents) != "previous output\n" {
+					t.Fatalf("existing output %s changed: %v", name, err)
+				}
+			}
+		})
+	}
+	t.Run("missing-output-directory", func(t *testing.T) {
 		runDir := t.TempDir()
-		csvPath := filepath.Join(runDir, "index_details.csv")
-		const previousCSV = "existing CSV report\n"
-		if err := os.WriteFile(csvPath, []byte(previousCSV), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		payload, err := json.Marshal(TaskResult{Task: "index_count_compare", Status: "OK", Message: "Expected migration differences.", Data: map[string]any{
-			"summary": map[string]any{"expectedMongosyncDifferences": 1},
-			"quickSummary": []any{map[string]any{
-				"ns": "application.orders", "assessment": "EXPECTED", "sourceCount": 1, "destinationCount": 2,
-				"expectedDifferenceCount": 1, "expectedIndexNames": []any{"_mongosync_dummy_shard_key_index"},
-				"expectedReasons": []any{"Removed during commit. Do not drop manually."},
-			}},
-		}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--out", filepath.Join(runDir, "report.json"), "--no-progress")
+		command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--out", filepath.Join("missing", "report.json"), "--no-progress")
 		command.Dir = runDir
-		command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_RESULT="+string(payload), "FAKE_EXIT_CODE=0")
 		output, err := command.CombinedOutput()
-		if err != nil || !bytes.Contains(output, []byte("index_details.md")) {
-			t.Fatalf("automatic Markdown report was not linked: %v\n%s", err, output)
+		if exitError, ok := err.(*exec.ExitError); !ok || exitError.ExitCode() != 1 || !bytes.Contains(output, []byte("ERROR creating logger")) {
+			t.Fatalf("missing directory was not reported: %v\n%s", err, output)
 		}
-		contents, err := os.ReadFile(filepath.Join(runDir, "index_details.md"))
-		if err != nil || !bytes.HasPrefix(contents, []byte("# Index Details\n")) || !bytes.Contains(contents, []byte("| application.orders | EXPECTED | 1 / 2 |")) {
-			t.Fatalf("automatic index Markdown report is incorrect: %v\n%s", err, contents)
-		}
-		if contents, err := os.ReadFile(csvPath); err != nil || string(contents) != previousCSV {
-			t.Fatalf("existing CSV report was changed: %v", err)
+		entries, err := os.ReadDir(runDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("missing directory left output in the working directory: %v", err)
 		}
 	})
 	for _, variant := range []string{"summary", "markdown", "per-namespace", "quick-summary"} {
@@ -573,7 +680,7 @@ exit "${FAKE_EXIT_CODE:-0}"
 		})
 	}
 	for _, taskStatus := range []string{"OK", "WARN", "ERROR", "SKIP"} {
-		t.Run("json-stdout/"+taskStatus, func(t *testing.T) {
+		t.Run("default-json-file/"+taskStatus, func(t *testing.T) {
 			command := exec.Command(binaryPath, "--mongosh-path", helperPath, "--no-progress")
 			command.Dir = t.TempDir()
 			command.Env = append(os.Environ(), "EXPECTED_INDEX_MODE=mongosync-precommit", "FAKE_STATUS="+taskStatus, "FAKE_EXIT_CODE=0")
@@ -585,9 +692,16 @@ exit "${FAKE_EXIT_CODE:-0}"
 					t.Fatalf("execute CLI: %v", err)
 				}
 			}
+			if len(stdout) != 0 {
+				t.Fatalf("default output must not write JSON to stdout: %s", stdout)
+			}
+			data, err := os.ReadFile(filepath.Join(command.Dir, appName+"_report.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
 			var report JSONReport
-			if err := json.Unmarshal(stdout, &report); err != nil {
-				t.Fatalf("stdout is not a standalone JSON report: %v\n%s", err, stdout)
+			if err := json.Unmarshal(data, &report); err != nil {
+				t.Fatalf("default file is not a standalone JSON report: %v", err)
 			}
 			wantCount := len(tasks)
 			if taskStatus == "SKIP" {

@@ -1,7 +1,7 @@
 # migration-cutover-readiness-check
 
 A read-only command-line tool for reviewing MongoDB source and destination clusters
-before application cutover. Version **0.8.0** runs seven checks and reports `OK`,
+before application cutover. Version **0.9.0** runs seven checks and reports `OK`,
 `WARN`, or `ERROR`, with JSON for automation and Markdown tables for human review.
 
 This tool does not migrate data, commit mongosync, rebalance collections, or switch
@@ -117,12 +117,13 @@ mkdir -p out
   --source-uri-file ./source-uri \
   --dest-uri-file ./destination-uri \
   --out ./out/migration-cutover-readiness-check_report.json \
-  --summary-out ./out/summary.md
+  --summary-out summary.md
 ```
 
 Review `out/summary.md` first and use the JSON report for structured details.
-When index differences exist, `index_details.md` is also written in the current
-directory. Activity is appended to `migration-cutover-readiness-check.log` there.
+When index differences exist, `out/index_details.md` is also written. Activity is
+appended to `out/migration-cutover-readiness-check.log`. All files share the JSON
+report's directory; without `--out`, they use the current working directory.
 These are local reports; do not commit database metadata or logs.
 
 Each URI file must contain only its MongoDB connection string and must have
@@ -147,8 +148,8 @@ list replica-set members or mongos routers; an SRV URI uses a single DNS hostnam
 without an explicit port. TLS is enabled by default for SRV; explicit `tls`/`ssl`
 options are preserved. Standard URIs retain their native TLS defaults.
 
-The logging notice, live task progress, and final verdict go to stderr. Stdout
-contains only JSON when `--out` is omitted, and is empty when `--out` is supplied.
+The logging notice, live task progress, and final verdict go to stderr. Stdout is
+empty: JSON is always written to a file, including when `--out` is omitted.
 Warnings return exit code `3`; errors return `1`. See [Exit Codes](#exit-codes)
 before wiring the command into automation.
 
@@ -171,22 +172,42 @@ per-task result identifiers are unchanged.
 | `--strict` | No | `false` | Disable the default pre-cutover index allowances and require exact index attributes. Use after cutover to verify restored attributes. |
 | `--no-progress` | No | `false` | Disable live task progress; the final verdict and logging notice still go to stderr. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
-| `--out` | No | stdout | File path for the aggregate JSON report. |
+| `--out` | No | `migration-cutover-readiness-check_report.json` | JSON report path; its parent directory is used for every output file. |
 | `--mongosh-path` | No | `mongosh` on `PATH` | Explicit path or executable name for `mongosh`. Useful when multiple versions are installed. |
-| `--summary-out` | No | empty | File path for the Markdown summary with balance and index detail tables, e.g. `summary.md`. |
-| `--csv-out` | No | empty | Legacy three-column summary CSV. Prefer `--summary-out` for human review. |
+| `--summary-out` | No | empty | Markdown summary filename, e.g. `summary.md`, inside the selected output directory. Any supplied directory is ignored. |
+| `--csv-out` | No | empty | Legacy summary CSV filename inside the selected output directory. Any supplied directory is ignored. Prefer Markdown for human review. |
+
+### Output Paths
+
+Version 0.9.0 changes the output contract: omitting `--out` writes
+`migration-cutover-readiness-check_report.json` in the current working directory,
+not JSON to stdout. This is the directory where you run the command, not necessarily
+the directory containing the executable. Update automation that previously piped
+the command's stdout into a JSON reader.
+
+`--out` remains a file path, not a directory argument. Its parent directory also
+receives the activity log, automatic index report, and requested summary/CSV files.
+Only the filenames from `--summary-out` and `--csv-out` are used: for example,
+`--out ./out/report.json --summary-out ./elsewhere/summary.md` writes the summary
+to `./out/summary.md`. Without `--out`, requested summaries also use the current
+working directory. These flags remain optional; summaries are not generated unless
+requested.
+
+Output filenames must be distinct, ignoring case, including the reserved automatic
+index and log filenames. Collisions exit `2` before opening any output files.
+Create the selected directory before running. Existing reports in other locations
+are not moved or deleted.
 
 ### Exit Codes
 
-Version 0.8.0 changes the CLI contract for automation: warnings and failed checks
-no longer exit successfully, and human-readable output no longer shares stdout
-with JSON. Positional arguments and non-finite warning thresholds are rejected.
+Warnings and failed checks return nonzero exit codes. Positional arguments and
+non-finite warning thresholds are rejected.
 
 | Code | Meaning |
 | --- | --- |
 | `0` | At least one applicable check ran and all applicable checks passed. `--help` also exits `0`. |
 | `1` | A check or subprocess failed, a task returned an invalid status, or a runner/output operation failed. |
-| `2` | Invalid flags, arguments, URI inputs, thresholds, or timeout settings. |
+| `2` | Invalid flags, arguments, URI inputs, thresholds, timeout settings, or colliding output filenames. |
 | `3` | One or more checks warned, or no applicable checks completed. |
 
 Errors take precedence over warnings. Skipped checks do not count as passed
@@ -194,8 +215,8 @@ checks. JSON and requested Markdown/CSV reports are written before returning a c
 exit code; runner or output failures can prevent report completion. An exit code
 of `0` is not authorization to redirect application traffic.
 
-To preserve the runner's exit code while inspecting JSON, redirect to a file and
-inspect it afterward, or use `set -o pipefail` when piping into tools such as `jq`.
+Capture the runner's exit code before inspecting its JSON file with tools such as
+`jq`; piping the command's stdout no longer provides the report.
 
 ### Supplying Connection Strings Securely
 
@@ -424,15 +445,18 @@ relevant task source and rebuilding.
 
 ## Output
 
+All locations below use the parent directory of `--out`, or the current working
+directory when `--out` is omitted.
+
 | Output | Location | When Written |
 | --- | --- | --- |
-| Aggregate JSON | `--out`, otherwise stdout | After task execution, including reported check failures |
-| Detailed Markdown summary | `--summary-out` | When requested |
-| Standalone index Markdown | `index_details.md` in the working directory | When unexpected or expected index differences have reportable rows |
-| Legacy summary CSV | `--csv-out` | When requested |
-| Activity log | `migration-cutover-readiness-check.log` in the working directory | Appended during a run |
+| Aggregate JSON | `--out`, defaulting to `migration-cutover-readiness-check_report.json` | After task execution, including reported check failures |
+| Detailed Markdown summary | Filename from `--summary-out` | When requested |
+| Standalone index Markdown | `index_details.md` | When unexpected or expected index differences have reportable rows |
+| Legacy summary CSV | Filename from `--csv-out` | When requested |
+| Activity log | `migration-cutover-readiness-check.log` | Appended during a run |
 
-Create parent directories for output paths before running. File-open/write failures
+Create the selected output directory before running. File-open/write failures
 return exit code `1`; invalid arguments can stop execution before reports are written.
 Reports and logs can contain database, collection, index, and host names even after
 URI credentials are redacted. Keep them private.
@@ -482,12 +506,13 @@ See details:
 
 ### Aggregate JSON
 
-Written to `--out` (or stdout, without logging/progress/verdict text). One object
-with a `results[]` array, one entry per non-skipped task:
+Written to the JSON report file selected by `--out`, or the default report file
+in the current working directory. One object with a `results[]` array, one entry
+per non-skipped task:
 
 ```json
 {
-  "migrationCutoverReadinessCheckVersion": "0.8.0",
+  "migrationCutoverReadinessCheckVersion": "0.9.0",
   "results": [
     {
       "task": "storage_size_compare",
@@ -526,7 +551,7 @@ mkdir -p out
   --source-uri-file ./source-uri \
   --dest-uri-file ./destination-uri \
   --out ./out/migration-cutover-readiness-check_report.json \
-  --summary-out ./out/summary.md
+  --summary-out summary.md
 ```
 
 Example balance detail:
@@ -542,7 +567,7 @@ it can be used alongside `--summary-out`. Existing CSV files are not renamed or 
 ### Index Details Markdown
 
 When the index check detects missing, unexpected extra, or expected migration differences,
-the tool writes `index_details.md` automatically in the current directory (no flag needed).
+the tool writes `index_details.md` automatically beside the JSON report (no flag needed).
 It uses the same index table as the Markdown summary, with its own heading and index-check
 status. For example:
 
@@ -571,7 +596,8 @@ used; correct the output problem and rerun.
 
 ### Logs
 
-The tool appends activity logs to `migration-cutover-readiness-check.log` in the current directory.
+The tool appends activity logs to `migration-cutover-readiness-check.log` beside
+the JSON report, using the current working directory when `--out` is omitted.
 
 The log, JSON report, Markdown summary, legacy summary CSV, and automatic index-details Markdown are created with
 owner-only permissions (`0600`). Existing output files are also tightened to `0600`
@@ -609,6 +635,11 @@ their explanations; do not remove mongosync's temporary indexes manually. Use
 
 **An output path fails** - Create its parent directory and confirm it is writable.
 An existing JSON file does not prove that the Markdown or CSV outputs completed.
+
+**Output filenames must be distinct** - Give the JSON, Markdown summary, and CSV
+different filenames. The names `index_details.md` and
+`migration-cutover-readiness-check.log` are reserved for automatic outputs.
+Directory components on summary/CSV arguments do not distinguish their filenames.
 
 ---
 
@@ -730,11 +761,11 @@ code does not receive release credentials. Keep the action pins, Go requirement,
 Node.js version, and pinned actionlint/govulncheck versions current.
 
 After the reviewed changes have passed CI on `main`, tag the intended commit with
-the version in `appVersion` in `main.go`. For example, for version `0.8.0`:
+the version in `appVersion` in `main.go`. For example, for version `0.9.0`:
 
 ```bash
-git tag v0.8.0
-git push origin v0.8.0
+git tag v0.9.0
+git push origin v0.9.0
 ```
 
 The tag runs the same checks and builds. Only if they pass does CI create a

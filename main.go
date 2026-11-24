@@ -27,7 +27,7 @@ import (
 	"golang.org/x/term"
 )
 
-const appVersion = "0.8.0"
+const appVersion = "0.9.0"
 const appName = "migration-cutover-readiness-check"
 
 const (
@@ -97,8 +97,7 @@ func openPrivateFile(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-func newTextLogger() (*TextLogger, error) {
-	path := appName + ".log"
+func newTextLogger(path string) (*TextLogger, error) {
 	f, err := openPrivateFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
 	if err != nil {
 		return nil, err
@@ -953,10 +952,8 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 			notOK = append(notOK, r)
 		}
 	}
-	jsonHint := jsonPath
-	if strings.TrimSpace(jsonHint) == "" {
-		jsonHint = "(printed to stdout)"
-	}
+	jsonHint := firstNonEmpty(jsonPath, appName+"_report.json")
+	indexPath := filepath.Join(filepath.Dir(jsonHint), "index_details.md")
 	csvHint := csvPath
 	if strings.TrimSpace(csvHint) == "" {
 		csvHint = "(not requested)"
@@ -976,7 +973,7 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 			fmt.Fprintf(writer, "   CSV : %s\n", csvHint)
 		}
 		if hasIndexDetails {
-			fmt.Fprintln(writer, "   Index MD: index_details.md")
+			fmt.Fprintf(writer, "   Index MD: %s\n", indexPath)
 		}
 		return
 	}
@@ -992,7 +989,7 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 		fmt.Fprintf(writer, "   Summary CSV : %s\n", csvHint)
 	}
 	if hasIndexDetails {
-		fmt.Fprintln(writer, "   Index MD    : index_details.md")
+		fmt.Fprintf(writer, "   Index MD    : %s\n", indexPath)
 	}
 }
 
@@ -1006,17 +1003,39 @@ func run() int {
 	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use "+sourceURIEnv+")")
 	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use "+destURIEnv+")")
 	mongoshPathFlag := flag.String("mongosh-path", "mongosh", "Path or PATH name of the mongosh executable")
-	outFile := flag.String("out", "", "Write aggregate JSON to this file (defaults to stdout)")
+	outFile := flag.String("out", appName+"_report.json", "Write aggregate JSON to this file and place all other output files in its directory (defaults to the current working directory)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
 	strict := flag.Bool("strict", false, "Disable pre-cutover index allowances and require exact index attributes; use after cutover")
 	noProgress := flag.Bool("no-progress", false, "Disable live task progress on stderr")
-	summaryOut := flag.String("summary-out", "", "Write a Markdown report with per-namespace details to this file (e.g. summary.md)")
-	csvOut := flag.String("csv-out", "", "Write the legacy summary CSV; prefer --summary-out for Markdown details")
+	summaryOut := flag.String("summary-out", "", "Write Markdown details using this filename in the --out directory; any supplied directory is ignored")
+	csvOut := flag.String("csv-out", "", "Write the legacy summary CSV using this filename in the --out directory; any supplied directory is ignored")
 	execTimeout := flag.Duration("exec-timeout", 5*time.Minute, "Per-script execution timeout (e.g. 30s, 2m, 10m). 0 disables the timeout. When unset, per-script defaults apply for known catalog-heavy checks.")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "ERROR unexpected positional arguments; use --help for usage")
 		return 2
+	}
+
+	*outFile = filepath.Clean(firstNonEmpty(*outFile, appName+"_report.json"))
+	outputDir := filepath.Dir(*outFile)
+	for _, outputFile := range []*string{summaryOut, csvOut} {
+		if *outputFile != "" {
+			*outputFile = filepath.Join(outputDir, filepath.Base(*outputFile))
+		}
+	}
+	indexPath := filepath.Join(outputDir, "index_details.md")
+	logPath := filepath.Join(outputDir, appName+".log")
+	outputPaths := make(map[string]bool)
+	for _, outputPath := range []string{*outFile, *summaryOut, *csvOut, indexPath, logPath} {
+		if outputPath == "" {
+			continue
+		}
+		key := strings.ToLower(outputPath)
+		if outputPaths[key] {
+			fmt.Fprintf(os.Stderr, "ERROR output filenames must be distinct (ignoring case): %s\n", outputPath)
+			return 2
+		}
+		outputPaths[key] = true
 	}
 
 	indexMode := "mongosync-precommit"
@@ -1058,7 +1077,7 @@ func run() int {
 		return 2
 	}
 
-	logger, err := newTextLogger()
+	logger, err := newTextLogger(logPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR creating logger: %v\n", err)
 		return 1
@@ -1143,13 +1162,13 @@ func run() int {
 	}
 
 	wroteIndex := false
-	if wrote, err := maybeWriteIndexDetailsMarkdown("index_details.md", results); err != nil {
+	if wrote, err := maybeWriteIndexDetailsMarkdown(indexPath, results); err != nil {
 		logger.Error("write index details markdown failed", map[string]any{"error": err.Error()})
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	} else if wrote {
 		wroteIndex = true
-		logger.Info("wrote index details markdown", map[string]any{"path": "index_details.md"})
+		logger.Info("wrote index details markdown", map[string]any{"path": indexPath})
 	}
 
 	printTerminalSummary(os.Stderr, results, *outFile, *csvOut, *summaryOut, wroteIndex)
