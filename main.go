@@ -29,6 +29,7 @@ import (
 
 const appVersion = "0.9.0"
 const appName = "migration-cutover-readiness-check"
+const outputDirectory = "cutover-readiness-output"
 
 const (
 	sourceURIEnv = "MIGRATION_CUTOVER_READINESS_CHECK_SOURCE_URI"
@@ -952,7 +953,7 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 			notOK = append(notOK, r)
 		}
 	}
-	jsonHint := firstNonEmpty(jsonPath, appName+"_report.json")
+	jsonHint := firstNonEmpty(jsonPath, filepath.Join(outputDirectory, appName+"_report.json"))
 	indexPath := filepath.Join(filepath.Dir(jsonHint), "index_details.md")
 	csvHint := csvPath
 	if strings.TrimSpace(csvHint) == "" {
@@ -1003,12 +1004,9 @@ func run() int {
 	sourceURIFile := flag.String("source-uri-file", "", "Read the source MongoDB URI from an owner-only file (or use "+sourceURIEnv+")")
 	destURIFile := flag.String("dest-uri-file", "", "Read the destination MongoDB URI from an owner-only file (or use "+destURIEnv+")")
 	mongoshPathFlag := flag.String("mongosh-path", "mongosh", "Path or PATH name of the mongosh executable")
-	outFile := flag.String("out", appName+"_report.json", "Write aggregate JSON to this file and place all other output files in its directory (defaults to the current working directory)")
 	warnThreshold := flag.Float64("warn-threshold", 0.25, "Warn threshold as a fraction in (0,1) (task-specific)")
 	strict := flag.Bool("strict", false, "Disable pre-cutover index allowances and require exact index attributes; use after cutover")
 	noProgress := flag.Bool("no-progress", false, "Disable live task progress on stderr")
-	summaryOut := flag.String("summary-out", "", "Write Markdown details using this filename in the --out directory; any supplied directory is ignored")
-	csvOut := flag.String("csv-out", "", "Write the legacy summary CSV using this filename in the --out directory; any supplied directory is ignored")
 	execTimeout := flag.Duration("exec-timeout", 5*time.Minute, "Per-script execution timeout (e.g. 30s, 2m, 10m). 0 disables the timeout. When unset, per-script defaults apply for known catalog-heavy checks.")
 	flag.Parse()
 	if flag.NArg() != 0 {
@@ -1016,27 +1014,11 @@ func run() int {
 		return 2
 	}
 
-	*outFile = filepath.Clean(firstNonEmpty(*outFile, appName+"_report.json"))
-	outputDir := filepath.Dir(*outFile)
-	for _, outputFile := range []*string{summaryOut, csvOut} {
-		if *outputFile != "" {
-			*outputFile = filepath.Join(outputDir, filepath.Base(*outputFile))
-		}
-	}
-	indexPath := filepath.Join(outputDir, "index_details.md")
-	logPath := filepath.Join(outputDir, appName+".log")
-	outputPaths := make(map[string]bool)
-	for _, outputPath := range []string{*outFile, *summaryOut, *csvOut, indexPath, logPath} {
-		if outputPath == "" {
-			continue
-		}
-		key := strings.ToLower(outputPath)
-		if outputPaths[key] {
-			fmt.Fprintf(os.Stderr, "ERROR output filenames must be distinct (ignoring case): %s\n", outputPath)
-			return 2
-		}
-		outputPaths[key] = true
-	}
+	outFile := filepath.Join(outputDirectory, appName+"_report.json")
+	summaryOut := filepath.Join(outputDirectory, "summary.md")
+	csvOut := filepath.Join(outputDirectory, "summary.csv")
+	indexPath := filepath.Join(outputDirectory, "index_details.md")
+	logPath := filepath.Join(outputDirectory, appName+".log")
 
 	indexMode := "mongosync-precommit"
 	if *strict {
@@ -1077,6 +1059,10 @@ func run() int {
 		return 2
 	}
 
+	if err := os.MkdirAll(outputDirectory, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "ERROR creating output directory: %v\n", err)
+		return 1
+	}
 	logger, err := newTextLogger(logPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR creating logger: %v\n", err)
@@ -1087,7 +1073,7 @@ func run() int {
 	fmt.Fprintf(os.Stderr, "Logging to %s\n", logger.Path)
 	logger.Info("starting "+appName, map[string]any{
 		"version": appVersion, "taskSource": "embedded", "warnThreshold": *warnThreshold, "indexMode": indexMode,
-		"jsonOut": firstNonEmpty(*outFile, "(stdout)"), "csvOut": firstNonEmpty(*csvOut, "(none)"), "summaryOut": firstNonEmpty(*summaryOut, "(none)"), "logFile": logger.Path,
+		"jsonOut": outFile, "csvOut": csvOut, "summaryOut": summaryOut, "logFile": logger.Path,
 	})
 	logger.Debug("uri inputs", map[string]any{"source": sourceURIMethod, "destination": destURIMethod})
 
@@ -1136,30 +1122,26 @@ func run() int {
 
 	report := JSONReport{MigrationCutoverReadinessCheckVersion: appVersion, Results: results}
 
-	if err := writeJSON(*outFile, report); err != nil {
-		logger.Error("write json failed", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)"), "error": err.Error()})
+	if err := writeJSON(outFile, report); err != nil {
+		logger.Error("write json failed", map[string]any{"path": outFile, "error": err.Error()})
 		fmt.Fprintln(os.Stderr, err.Error())
 		return 1
 	}
-	logger.Info("wrote json", map[string]any{"path": firstNonEmpty(*outFile, "(stdout)")})
+	logger.Info("wrote json", map[string]any{"path": outFile})
 
-	if *summaryOut != "" {
-		if err := writeSummaryMarkdown(*summaryOut, results); err != nil {
-			logger.Error("write summary markdown failed", map[string]any{"path": *summaryOut, "error": err.Error()})
-			fmt.Fprintln(os.Stderr, err.Error())
-			return 1
-		}
-		logger.Info("wrote summary markdown", map[string]any{"path": *summaryOut})
+	if err := writeSummaryMarkdown(summaryOut, results); err != nil {
+		logger.Error("write summary markdown failed", map[string]any{"path": summaryOut, "error": err.Error()})
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 1
 	}
+	logger.Info("wrote summary markdown", map[string]any{"path": summaryOut})
 
-	if *csvOut != "" {
-		if err := writeSummaryCSV(*csvOut, results); err != nil {
-			logger.Error("write summary csv failed", map[string]any{"path": *csvOut, "error": err.Error()})
-			fmt.Fprintln(os.Stderr, err.Error())
-			return 1
-		}
-		logger.Info("wrote summary csv", map[string]any{"path": *csvOut})
+	if err := writeSummaryCSV(csvOut, results); err != nil {
+		logger.Error("write summary csv failed", map[string]any{"path": csvOut, "error": err.Error()})
+		fmt.Fprintln(os.Stderr, err.Error())
+		return 1
 	}
+	logger.Info("wrote summary csv", map[string]any{"path": csvOut})
 
 	wroteIndex := false
 	if wrote, err := maybeWriteIndexDetailsMarkdown(indexPath, results); err != nil {
@@ -1171,7 +1153,7 @@ func run() int {
 		logger.Info("wrote index details markdown", map[string]any{"path": indexPath})
 	}
 
-	printTerminalSummary(os.Stderr, results, *outFile, *csvOut, *summaryOut, wroteIndex)
+	printTerminalSummary(os.Stderr, results, outFile, csvOut, summaryOut, wroteIndex)
 	logger.Info("printed terminal verdict", nil)
 	logger.Info("done", nil)
 	return resultsExitCode(results)

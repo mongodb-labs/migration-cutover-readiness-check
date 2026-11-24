@@ -27,6 +27,7 @@ package-lock.json
 *.csv
 /index_details.md
 /out/
+/cutover-readiness-output/
 /*.log
 
 # Editor
