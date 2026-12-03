@@ -8,7 +8,41 @@ This tool does not migrate data, commit mongosync, rebalance collections, or swi
 application traffic. A passing report does not authorize cutover: separately confirm
 migration completion, data verification, and the destination's ability to accept writes.
 
-[Install](#install) · [Quick Start](#quick-start) · [What Gets Checked](#what-gets-checked) · [Troubleshooting](#troubleshooting)
+## Contents
+
+- [What It Does](#what-it-does)
+- [Install](#install)
+  - [Build from Source](#build-from-source)
+  - [Release Binaries](#release-binaries)
+- [Prerequisites](#prerequisites)
+- [Quick Start](#quick-start)
+  - [Prepare your connection files](#1-prepare-your-connection-files)
+  - [Run the check](#2-run-the-check)
+  - [Read the results](#3-read-the-results)
+- [Usage](#usage)
+  - [Flags](#flags)
+  - [Output Paths](#output-paths)
+  - [Exit Codes](#exit-codes)
+  - [Supplying Connection Strings Securely](#supplying-connection-strings-securely)
+  - [Execution Timeouts](#execution-timeouts)
+- [What Gets Checked](#what-gets-checked)
+  - [Storage size comparison](#storage_sizejs--storage-size-comparison)
+  - [Index parity](#index_countjs--index-parity)
+  - [Shard balance](#chunk_distributionjs--shard-balance)
+  - [Balancer state](#check_balancerjs--balancer-state)
+  - [Orphan documents](#orphans_checkjs---orphan-documents)
+  - [Free disk](#check_free_disk_spacejs--free-disk)
+  - [Cluster stability](#check_cluster_stabilityjs--cluster-stability)
+- [Output](#output)
+  - [Live Progress](#live-progress)
+  - [Terminal Verdict](#terminal-verdict)
+  - [Aggregate JSON](#aggregate-json)
+  - [Markdown Summary](#markdown-summary)
+  - [Index Details Markdown](#index-details-markdown)
+  - [Logs](#logs)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+- [Disclaimer](#disclaimer)
 
 ---
 
