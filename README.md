@@ -175,10 +175,9 @@ per-task result identifiers are unchanged.
 
 ### Output Paths
 
-Version 0.9.0 removes `--out`, `--summary-out`, and `--csv-out`. Remove them from
-existing commands; supplying them now exits `2`. No output options are required.
-The app creates `cutover-readiness-output/` under the directory where you run the
-command, not necessarily beside the executable, and uses these fixed filenames:
+No output options are required. The app creates `cutover-readiness-output/`
+under the directory where you run the command, not necessarily beside the
+executable, and uses these fixed filenames:
 
 ```text
 cutover-readiness-output/
@@ -515,7 +514,7 @@ One object with a `results[]` array, one entry per non-skipped task:
 
 ```json
 {
-  "migrationCutoverReadinessCheckVersion": "0.9.0",
+  "migrationCutoverReadinessCheckVersion": "1.0.0",
   "results": [
     {
       "task": "storage_size_compare",
