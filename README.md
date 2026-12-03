@@ -1,41 +1,43 @@
 # migration-cutover-readiness-check
 
-A read-only command-line tool for reviewing MongoDB source and destination clusters
-before application cutover. Version **0.9.0** runs seven checks and reports `OK`,
-`WARN`, or `ERROR`, with JSON for automation and Markdown tables for human review.
+A read-only command-line tool that checks your MongoDB clusters before you switch
+application traffic to a new cluster. It runs seven checks in one command and
+writes a Markdown summary, a JSON report, and a CSV summary automatically.
 
 This tool does not migrate data, commit mongosync, rebalance collections, or switch
 application traffic. A passing report does not authorize cutover: separately confirm
 migration completion, data verification, and the destination's ability to accept writes.
 
+[Install](#install) · [Quick Start](#quick-start) · [What Gets Checked](#what-gets-checked) · [Troubleshooting](#troubleshooting) · [For Contributors](#for-contributors)
+
 ---
 
 ## What It Does
 
-Before flipping traffic from a source MongoDB cluster to a destination cluster, there are a handful of things you want to be certain of: indexes match, the destination has free disk, the balancer is off, chunks are distributed sensibly, storage sizes are comparable, and so on. Doing each of those by hand is slow and easy to miss.
+- **Compares the source and destination:** storage size, collection names, and index definitions.
+- **Checks the destination:** free disk, cluster stability, and, for sharded
+  clusters, balancer state, data distribution, and orphaned documents.
 
-This tool runs all of those checks for you in one command. For each check it produces:
-
-- a one-line verdict (`OK`, `WARN`, `ERROR`, or `SKIP`),
-- a short human-readable message,
-- a structured JSON payload with the underlying numbers.
-
-You get back a JSON report, an optional Markdown summary with detailed tables, an automatic Markdown index-details report when differences are found, and a terminal verdict identifying checks that need review. Legacy summary CSV output remains available.
-
-The tool is read-only. It never writes to either cluster.
+Each check explains what it found or why it couldn't run. These checks do not
+compare individual documents or replace migration verification.
 
 ---
 
 ## Install
 
-Both installation options require `mongosh` at runtime. By default it is resolved
-on your `PATH`; use `--mongosh-path` for an explicit installation. Go is needed
-only to build from source, and Node.js is needed only for development tests.
+Use macOS or Linux. Install [MongoDB Shell (`mongosh`)](https://www.mongodb.com/docs/mongodb-shell/install/)
+and confirm that your terminal can find it:
+
+```bash
+mongosh --version
+```
+
+Go is only needed to build from source. Node.js is only needed for development tests.
 
 ### Build from Source
 
-No published releases are currently available. Build from the repository with
-Go 1.26.11 or later; use a currently patched, supported Go release.
+If there's no published binary on the [Releases page](https://github.com/idarowan/migration-cutover-readiness-check/releases),
+install [Go](https://go.dev/doc/install) 1.26.11 or later and build from source:
 
 ```bash
 git clone https://github.com/idarowan/migration-cutover-readiness-check.git
@@ -105,50 +107,51 @@ For sharded clusters, use a `mongos` connection string. A shard's replica-set UR
 
 ## Quick Start
 
-Create `source-uri` and `destination-uri` securely, each containing one connection
-string. Do not include real credentials in shell commands or commit these files.
-Then run from the directory containing the executable and URI files:
+### 1. Prepare your connection files
+
+The **source** is the cluster your application uses today. The **destination**
+is the cluster you plan to switch it to. From the directory containing the
+executable, create two private files:
 
 ```bash
+(umask 077; touch ./source-uri ./destination-uri)
 chmod 600 ./source-uri ./destination-uri
+```
 
+Open the files in your editor. Put the source connection string in `source-uri`
+and the destination connection string in `destination-uri`, one line per file.
+For a sharded cluster, use its `mongos` router address, not the address of an
+individual shard. Keep these files private; don't paste credentials into shell
+commands or commit the files. See [connection string examples](#supplying-connection-strings-securely).
+
+### 2. Run the check
+
+```bash
 ./migration-cutover-readiness-check \
   --source-uri-file ./source-uri \
   --dest-uri-file ./destination-uri
 ```
 
-The app automatically creates `cutover-readiness-output/` in your current working
-directory. Review `cutover-readiness-output/summary.md` first and use the JSON
-report for structured details. JSON, Markdown, CSV, and the activity log are
-automatic; `index_details.md` is also written when index differences exist.
-These are local reports; do not commit database metadata or logs.
+When checking a migration **before** mongosync commit, use the command as shown:
+it allows certain temporary index differences. When you need exact index parity,
+such as **after** commit, add `--strict`.
 
-Each URI file must contain only its MongoDB connection string and must have
-owner-only permissions (`0600` or stricter). Raw connection strings are deliberately
-not accepted as command-line arguments because process arguments can be visible to
-other users through `ps` or `/proc/<pid>/cmdline`.
+### 3. Read the results
 
-All tasks accept standard single-host or multi-host `mongodb://` URIs and DNS
-seed-list `mongodb+srv://` URIs. Source and destination may use different formats.
-Each task passes the original URI unchanged to mongosh's `Mongo` constructor for
-native connection-string validation, seed discovery, and authentication. Examples
-of URI-file contents (replace the example credentials and hosts):
+Open `cutover-readiness-output/summary.md` first. The tool creates the folder
+in the directory where you run the command; you don't need any output flags.
 
-```text
-mongodb://user:password@db1.example:27017,db2.example:27018/application?replicaSet=rs0&authSource=admin&tls=true
-mongodb+srv://user:password@cluster.example/application?authSource=admin
-mongodb://user:password@[2001:db8::1]:27017,[2001:db8::2]:27018/application?replicaSet=rs0&authSource=admin
-```
+| Result | What to do |
+| --- | --- |
+| `OK` | The check passed. A passing run is one input to your cutover decision. |
+| `WARN` | Review the finding and decide whether it needs action before cutover. |
+| `ERROR` | Investigate the failed check or connection before relying on its result. |
+| `SKIP` | Read why the check didn't run. A skipped check is not a pass. |
 
-Percent-encode reserved characters in credentials. Standard multi-host URIs can
-list replica-set members or mongos routers; an SRV URI uses a single DNS hostname
-without an explicit port. TLS is enabled by default for SRV; explicit `tls`/`ssl`
-options are preserved. Standard URIs retain their native TLS defaults.
-
-The logging notice, live task progress, and final verdict go to stderr. Stdout is
-empty: reports are always written to files in the automatic output folder.
-Warnings return exit code `3`; errors return `1`. See [Exit Codes](#exit-codes)
-before wiring the command into automation.
+Use `index_details.md` when the current run reports index differences. See
+[Output Paths](#output-paths) for the other files, [Exit Codes](#exit-codes) for
+automation, and [Troubleshooting](#troubleshooting) if the run fails. Keep
+reports private; they can contain cluster metadata.
 
 ---
 
@@ -213,12 +216,20 @@ Capture the runner's exit code before inspecting its JSON file with tools such a
 
 ### Supplying Connection Strings Securely
 
-Protected URI files are recommended for production and automation:
+Use one connection string per file and permissions `0600` or stricter. Source
+and destination may use different URI formats. These are example file contents,
+not shell commands; use your deployment's own connection string and TLS options.
 
-```bash
-chmod 600 ./source-uri ./destination-uri
-./migration-cutover-readiness-check --source-uri-file ./source-uri --dest-uri-file ./destination-uri
+```text
+mongodb://user:password@router.example:27017/admin?authSource=admin
+mongodb://user:password@db1.example:27017,db2.example:27018/admin?replicaSet=rs0&authSource=admin&tls=true
+mongodb+srv://user:password@cluster.example/admin?authSource=admin
+mongodb://user:password@[2001:db8::1]:27017,[2001:db8::2]:27018/admin?replicaSet=rs0&authSource=admin
 ```
+
+Percent-encode reserved characters in credentials. Use the `replicaSet` option
+for replica-set connections when required, not for `mongos` connections. An SRV URI
+uses one DNS name without a port and enables TLS by default unless overridden.
 
 As an alternative, supply these variables through your process environment or
 secret manager and omit the corresponding URI-file flags:
@@ -608,10 +619,12 @@ when reused.
 **`mongosh executable not found`** — Install mongosh, make sure it is on your `PATH`, or provide its location with `--mongosh-path /absolute/path/to/mongosh`.
 
 **Connection or server-selection errors** - Check the URI file or configured
-environment variable, authentication database, DNS, TLS options, and network/access-list
-rules. Confirm both endpoints are reachable. A successful mongos connection does
-not establish direct connectivity to the shard members used by stability checks.
-Do not move credentials into command-line arguments while debugging.
+environment variable for the failing cluster first. If you meant to check a
+sharded cluster, confirm the URI points to `mongos` and doesn't carry an old
+`replicaSet` option. Check that the hostnames resolve and that your machine can
+reach them; then check the authentication database, TLS settings, and network
+allowlist. Stability checks may need direct access to members even when the router
+is reachable. Keep credentials out of command-line arguments while debugging.
 
 **`Script timed out after 5m0s`** — A check ran longer than its timeout. For known-slow checks the default is already 20–60 minutes; bump globally with `--exec-timeout 90m` or disable entirely with `--exec-timeout 0`.
 
@@ -635,7 +648,7 @@ An existing JSON file does not prove that the Markdown or CSV outputs completed.
 
 ## For Contributors
 
-Everything below this line is for people working **on** the tool, not just using it.
+This section covers local development, tests, and release packaging.
 
 ### Project Layout
 
@@ -736,9 +749,8 @@ The [CI workflow](.github/workflows/ci.yml) runs for pull requests, pushes to
 - Linux and macOS Intel jobs install the Go version from `go.mod` and Node.js 24, verify
   module checksums and Go formatting, run the JavaScript tests explicitly, and run
   `go test -race -count=1 ./...` and `go vet ./...`. Node.js is mandatory in CI.
-- The macOS test job uses `macos-15-intel` to avoid the ARM runner-capacity issue
-  encountered during initial CI activation. Both release architectures are still
-  built and scanned; ARM runtime coverage remains part of platform validation.
+- The macOS CI test job runs on Intel. Both macOS release architectures are built
+  and scanned; test ARM runtime behavior separately on Apple Silicon.
 - A separate job validates the workflow with actionlint and scans the source with
   govulncheck. `GOTOOLCHAIN=local` keeps scans and builds on the selected compiler.
 - After those jobs pass, CI builds all four documented release targets, inspects
