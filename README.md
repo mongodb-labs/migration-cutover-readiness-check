@@ -860,3 +860,10 @@ licenses and attribution requirements.
 for linked Go modules, Unicode data, and the Go runtime/standard library. Include
 both `LICENSE` and `THIRD_PARTY_NOTICES.md` whenever redistributing binaries,
 including locally built copies. External tools such as mongosh are not bundled.
+
+## Disclaimer
+
+This tool is provided as is, without warranties. See sections 7 and 8 of the
+[Apache License, Version 2.0](LICENSE) for the warranty disclaimer and limits
+of liability. Test the tool in a representative non-production environment
+and review its findings before using them to make a cutover decision.
