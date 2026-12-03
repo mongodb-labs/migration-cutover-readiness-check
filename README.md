@@ -1,41 +1,43 @@
 # migration-cutover-readiness-check
 
-A read-only command-line tool for reviewing MongoDB source and destination clusters
-before application cutover. Version **0.8.0** runs seven checks and reports `OK`,
-`WARN`, or `ERROR`, with JSON for automation and Markdown tables for human review.
+A read-only command-line tool that checks your MongoDB clusters before you switch
+application traffic to a new cluster. It runs seven checks in one command and
+writes a Markdown summary, a JSON report, and a CSV summary automatically.
 
 This tool does not migrate data, commit mongosync, rebalance collections, or switch
 application traffic. A passing report does not authorize cutover: separately confirm
 migration completion, data verification, and the destination's ability to accept writes.
 
+[Install](#install) · [Quick Start](#quick-start) · [What Gets Checked](#what-gets-checked) · [Troubleshooting](#troubleshooting)
+
 ---
 
 ## What It Does
 
-Before flipping traffic from a source MongoDB cluster to a destination cluster, there are a handful of things you want to be certain of: indexes match, the destination has free disk, the balancer is off, chunks are distributed sensibly, storage sizes are comparable, and so on. Doing each of those by hand is slow and easy to miss.
+- **Compares the source and destination:** storage size, collection names, and index definitions.
+- **Checks the destination:** free disk, cluster stability, and, for sharded
+  clusters, balancer state, data distribution, and orphaned documents.
 
-This tool runs all of those checks for you in one command. For each check it produces:
-
-- a one-line verdict (`OK`, `WARN`, `ERROR`, or `SKIP`),
-- a short human-readable message,
-- a structured JSON payload with the underlying numbers.
-
-You get back a JSON report, an optional Markdown summary with detailed tables, an automatic Markdown index-details report when differences are found, and a terminal verdict identifying checks that need review. Legacy summary CSV output remains available.
-
-The tool is read-only. It never writes to either cluster.
+Each check explains what it found or why it couldn't run. These checks do not
+compare individual documents or replace migration verification.
 
 ---
 
 ## Install
 
-Both installation options require `mongosh` at runtime. By default it is resolved
-on your `PATH`; use `--mongosh-path` for an explicit installation. Go is needed
-only to build from source, and Node.js is needed only for development tests.
+Use macOS or Linux. Install [MongoDB Shell (`mongosh`)](https://www.mongodb.com/docs/mongodb-shell/install/)
+and confirm that your terminal can find it:
+
+```bash
+mongosh --version
+```
+
+Go is only needed to build from source. Node.js is only needed for development tests.
 
 ### Build from Source
 
-No published releases are currently available. Build from the repository with
-Go 1.26.11 or later; use a currently patched, supported Go release.
+If there's no published binary on the [Releases page](https://github.com/idarowan/migration-cutover-readiness-check/releases),
+install [Go](https://go.dev/doc/install) 1.26.11 or later and build from source:
 
 ```bash
 git clone https://github.com/idarowan/migration-cutover-readiness-check.git
@@ -45,7 +47,6 @@ CGO_ENABLED=0 go build -mod=readonly -trimpath -o migration-cutover-readiness-ch
 ```
 
 If the repository is already checked out, run the build from its root directory.
-See [For Contributors](#for-contributors) for tests and cross-platform builds.
 
 ### Release Binaries
 
@@ -105,52 +106,51 @@ For sharded clusters, use a `mongos` connection string. A shard's replica-set UR
 
 ## Quick Start
 
-Create `source-uri` and `destination-uri` securely, each containing one connection
-string. Do not include real credentials in shell commands or commit these files.
-Then run from the directory containing the executable and URI files:
+### 1. Prepare your connection files
+
+The **source** is the cluster your application uses today. The **destination**
+is the cluster you plan to switch it to. From the directory containing the
+executable, create two private files:
 
 ```bash
+(umask 077; touch ./source-uri ./destination-uri)
 chmod 600 ./source-uri ./destination-uri
-mkdir -p out
+```
 
+Open the files in your editor. Put the source connection string in `source-uri`
+and the destination connection string in `destination-uri`, one line per file.
+For a sharded cluster, use its `mongos` router address, not the address of an
+individual shard. Keep these files private; don't paste credentials into shell
+commands or commit the files. See [connection string examples](#supplying-connection-strings-securely).
+
+### 2. Run the check
+
+```bash
 ./migration-cutover-readiness-check \
   --source-uri-file ./source-uri \
-  --dest-uri-file ./destination-uri \
-  --out ./out/migration-cutover-readiness-check_report.json \
-  --summary-out ./out/summary.md
+  --dest-uri-file ./destination-uri
 ```
 
-Review `out/summary.md` first and use the JSON report for structured details.
-When index differences exist, `index_details.md` is also written in the current
-directory. Activity is appended to `migration-cutover-readiness-check.log` there.
-These are local reports; do not commit database metadata or logs.
+When checking a migration **before** mongosync commit, use the command as shown:
+it allows certain temporary index differences. When you need exact index parity,
+such as **after** commit, add `--strict`.
 
-Each URI file must contain only its MongoDB connection string and must have
-owner-only permissions (`0600` or stricter). Raw connection strings are deliberately
-not accepted as command-line arguments because process arguments can be visible to
-other users through `ps` or `/proc/<pid>/cmdline`.
+### 3. Read the results
 
-All tasks accept standard single-host or multi-host `mongodb://` URIs and DNS
-seed-list `mongodb+srv://` URIs. Source and destination may use different formats.
-Each task passes the original URI unchanged to mongosh's `Mongo` constructor for
-native connection-string validation, seed discovery, and authentication. Examples
-of URI-file contents (replace the example credentials and hosts):
+Open `cutover-readiness-output/summary.md` first. The tool creates the folder
+in the directory where you run the command; you don't need any output flags.
 
-```text
-mongodb://user:password@db1.example:27017,db2.example:27018/application?replicaSet=rs0&authSource=admin&tls=true
-mongodb+srv://user:password@cluster.example/application?authSource=admin
-mongodb://user:password@[2001:db8::1]:27017,[2001:db8::2]:27018/application?replicaSet=rs0&authSource=admin
-```
+| Result | What to do |
+| --- | --- |
+| `OK` | The check passed. A passing run is one input to your cutover decision. |
+| `WARN` | Review the finding and decide whether it needs action before cutover. |
+| `ERROR` | Investigate the failed check or connection before relying on its result. |
+| `SKIP` | Read why the check didn't run. A skipped check is not a pass. |
 
-Percent-encode reserved characters in credentials. Standard multi-host URIs can
-list replica-set members or mongos routers; an SRV URI uses a single DNS hostname
-without an explicit port. TLS is enabled by default for SRV; explicit `tls`/`ssl`
-options are preserved. Standard URIs retain their native TLS defaults.
-
-The logging notice, live task progress, and final verdict go to stderr. Stdout
-contains only JSON when `--out` is omitted, and is empty when `--out` is supplied.
-Warnings return exit code `3`; errors return `1`. See [Exit Codes](#exit-codes)
-before wiring the command into automation.
+Use `index_details.md` when the current run reports index differences. See
+[Output Paths](#output-paths) for the other files, [Exit Codes](#exit-codes) for
+automation, and [Troubleshooting](#troubleshooting) if the run fails. Keep
+reports private; they can contain cluster metadata.
 
 ---
 
@@ -171,16 +171,32 @@ per-task result identifiers are unchanged.
 | `--strict` | No | `false` | Disable the default pre-cutover index allowances and require exact index attributes. Use after cutover to verify restored attributes. |
 | `--no-progress` | No | `false` | Disable live task progress; the final verdict and logging notice still go to stderr. |
 | `--exec-timeout` | No | per-script (see below) | Per-script execution timeout, e.g. `30s`, `2m`, `10m`. `0` disables the timeout. |
-| `--out` | No | stdout | File path for the aggregate JSON report. |
 | `--mongosh-path` | No | `mongosh` on `PATH` | Explicit path or executable name for `mongosh`. Useful when multiple versions are installed. |
-| `--summary-out` | No | empty | File path for the Markdown summary with balance and index detail tables, e.g. `summary.md`. |
-| `--csv-out` | No | empty | Legacy three-column summary CSV. Prefer `--summary-out` for human review. |
+
+### Output Paths
+
+Version 0.9.0 removes `--out`, `--summary-out`, and `--csv-out`. Remove them from
+existing commands; supplying them now exits `2`. No output options are required.
+The app creates `cutover-readiness-output/` under the directory where you run the
+command, not necessarily beside the executable, and uses these fixed filenames:
+
+```text
+cutover-readiness-output/
+  migration-cutover-readiness-check_report.json
+  summary.md
+  summary.csv
+  migration-cutover-readiness-check.log
+  index_details.md    (when index differences exist)
+```
+
+Update automation to read the JSON file instead of piping stdout. Subsequent runs
+replace reports and append to the log. Preserve any reports you need before
+running again. Existing reports in other locations are not moved or deleted.
 
 ### Exit Codes
 
-Version 0.8.0 changes the CLI contract for automation: warnings and failed checks
-no longer exit successfully, and human-readable output no longer shares stdout
-with JSON. Positional arguments and non-finite warning thresholds are rejected.
+Warnings and failed checks return nonzero exit codes. Positional arguments and
+non-finite warning thresholds are rejected.
 
 | Code | Meaning |
 | --- | --- |
@@ -190,21 +206,29 @@ with JSON. Positional arguments and non-finite warning thresholds are rejected.
 | `3` | One or more checks warned, or no applicable checks completed. |
 
 Errors take precedence over warnings. Skipped checks do not count as passed
-checks. JSON and requested Markdown/CSV reports are written before returning a check-based
+checks. JSON, Markdown, and CSV reports are written before returning a check-based
 exit code; runner or output failures can prevent report completion. An exit code
 of `0` is not authorization to redirect application traffic.
 
-To preserve the runner's exit code while inspecting JSON, redirect to a file and
-inspect it afterward, or use `set -o pipefail` when piping into tools such as `jq`.
+Capture the runner's exit code before inspecting its JSON file with tools such as
+`jq`; piping the command's stdout no longer provides the report.
 
 ### Supplying Connection Strings Securely
 
-Protected URI files are recommended for production and automation:
+Use one connection string per file and permissions `0600` or stricter. Source
+and destination may use different URI formats. These are example file contents,
+not shell commands; use your deployment's own connection string and TLS options.
 
-```bash
-chmod 600 ./source-uri ./destination-uri
-./migration-cutover-readiness-check --source-uri-file ./source-uri --dest-uri-file ./destination-uri
+```text
+mongodb://user:password@router.example:27017/admin?authSource=admin
+mongodb://user:password@db1.example:27017,db2.example:27018/admin?replicaSet=rs0&authSource=admin&tls=true
+mongodb+srv://user:password@cluster.example/admin?authSource=admin
+mongodb://user:password@[2001:db8::1]:27017,[2001:db8::2]:27018/admin?replicaSet=rs0&authSource=admin
 ```
+
+Percent-encode reserved characters in credentials. Use the `replicaSet` option
+for replica-set connections when required, not for `mongos` connections. An SRV URI
+uses one DNS name without a port and enables TLS by default unless overridden.
 
 As an alternative, supply these variables through your process environment or
 secret manager and omit the corresponding URI-file flags:
@@ -265,9 +289,7 @@ Pre-cutover handling is enabled by default. No migration-mode flag is needed:
 ```bash
 ./migration-cutover-readiness-check \
   --source-uri-file ./source-uri \
-  --dest-uri-file ./destination-uri \
-  --out ./precommit_report.json \
-  --summary-out ./precommit_summary.md
+  --dest-uri-file ./destination-uri
 ```
 
 The default accepts only these documented, directional changes on otherwise
@@ -424,15 +446,18 @@ relevant task source and rebuilding.
 
 ## Output
 
+All files below are written under `cutover-readiness-output/` in the current
+working directory. The folder is created automatically.
+
 | Output | Location | When Written |
 | --- | --- | --- |
-| Aggregate JSON | `--out`, otherwise stdout | After task execution, including reported check failures |
-| Detailed Markdown summary | `--summary-out` | When requested |
-| Standalone index Markdown | `index_details.md` in the working directory | When unexpected or expected index differences have reportable rows |
-| Legacy summary CSV | `--csv-out` | When requested |
-| Activity log | `migration-cutover-readiness-check.log` in the working directory | Appended during a run |
+| Aggregate JSON | `migration-cutover-readiness-check_report.json` | After task execution, including reported check failures |
+| Detailed Markdown summary | `summary.md` | After the JSON report |
+| Standalone index Markdown | `index_details.md` | When unexpected or expected index differences have reportable rows |
+| Legacy summary CSV | `summary.csv` | After the Markdown summary |
+| Activity log | `migration-cutover-readiness-check.log` | Appended during a run |
 
-Create parent directories for output paths before running. File-open/write failures
+Directory-creation and file-open/write failures
 return exit code `1`; invalid arguments can stop execution before reports are written.
 Reports and logs can contain database, collection, index, and host names even after
 URI credentials are redacted. Keep them private.
@@ -464,8 +489,9 @@ assume all seven checks apply; the actual count excludes skipped checks:
 
 ```text
  All 7 applicable checks passed. Confirm migration completion before cutover.
-   JSON: ./out/migration-cutover-readiness-check_report.json
-   Markdown: ./out/summary.md
+  JSON: cutover-readiness-output/migration-cutover-readiness-check_report.json
+  Markdown: cutover-readiness-output/summary.md
+  CSV : cutover-readiness-output/summary.csv
 ```
 
 or a punch list of what to look at:
@@ -476,18 +502,20 @@ or a punch list of what to look at:
    - chunk_distribution_compare — ERROR: Destination collections: permission denied
 
 See details:
-   JSON report : ./out/migration-cutover-readiness-check_report.json
-   Summary MD  : ./out/summary.md
+  JSON report : cutover-readiness-output/migration-cutover-readiness-check_report.json
+  Summary MD  : cutover-readiness-output/summary.md
+  Summary CSV : cutover-readiness-output/summary.csv
 ```
 
 ### Aggregate JSON
 
-Written to `--out` (or stdout, without logging/progress/verdict text). One object
-with a `results[]` array, one entry per non-skipped task:
+Written automatically to
+`cutover-readiness-output/migration-cutover-readiness-check_report.json`.
+One object with a `results[]` array, one entry per non-skipped task:
 
 ```json
 {
-  "migrationCutoverReadinessCheckVersion": "0.8.0",
+  "migrationCutoverReadinessCheckVersion": "0.9.0",
   "results": [
     {
       "task": "storage_size_compare",
@@ -516,17 +544,15 @@ remain visible without making an otherwise healthy task warn.
 
 ### Markdown Summary
 
-Written when `--summary-out` is provided. The overview lists every non-skipped check,
+Written automatically to `cutover-readiness-output/summary.md`.
+The overview lists every non-skipped check,
 its status, and findings. Separate tables show all reported balance issues and index
 differences, including expected mongosync indexes and the exact temporary option changes.
 
 ```bash
-mkdir -p out
 ./migration-cutover-readiness-check \
   --source-uri-file ./source-uri \
-  --dest-uri-file ./destination-uri \
-  --out ./out/migration-cutover-readiness-check_report.json \
-  --summary-out ./out/summary.md
+  --dest-uri-file ./destination-uri
 ```
 
 Example balance detail:
@@ -536,13 +562,14 @@ Example balance detail:
 | crm.__counters | EXPECTED | shard-a: 37 B (100%); shard-b: 0 B (0%) | 18.5 B | 100% deviation (informational) | One document cannot be split across shards. No balancing action is required. |
 
 Tables escape embedded pipes, markup, and line breaks. Output remains credential-redacted.
-`--csv-out` still writes the legacy `task,status,message` CSV for existing integrations;
-it can be used alongside `--summary-out`. Existing CSV files are not renamed or deleted.
+The legacy `task,status,message` CSV is also written automatically to
+`cutover-readiness-output/summary.csv`. Existing CSV files elsewhere are not moved
+or deleted.
 
 ### Index Details Markdown
 
 When the index check detects missing, unexpected extra, or expected migration differences,
-the tool writes `index_details.md` automatically in the current directory (no flag needed).
+the tool writes `cutover-readiness-output/index_details.md` automatically.
 It uses the same index table as the Markdown summary, with its own heading and index-check
 status. For example:
 
@@ -562,7 +589,7 @@ JSON/summary and the terminal's `Index MD` link to identify newly generated outp
 
 The automatic index CSV is no longer generated. Existing `index_details.csv` files are
 left untouched; use the Markdown report for the current run. This does not change
-the optional legacy summary CSV produced by `--csv-out`.
+the automatic legacy summary CSV in `cutover-readiness-output/summary.csv`.
 
 If Markdown or CSV output cannot be written or closed (or a CSV cannot be flushed), the runner exits `1` and
 reports the output failure instead of printing a completed verdict. The JSON
@@ -571,8 +598,10 @@ used; correct the output problem and rerun.
 
 ### Logs
 
-The tool appends activity logs to `migration-cutover-readiness-check.log` in the current directory.
+The tool appends activity logs to
+`cutover-readiness-output/migration-cutover-readiness-check.log`.
 
+New output directories are created with owner-only permissions (`0700`).
 The log, JSON report, Markdown summary, legacy summary CSV, and automatic index-details Markdown are created with
 owner-only permissions (`0600`). Existing output files are also tightened to `0600`
 when reused.
@@ -589,10 +618,12 @@ when reused.
 **`mongosh executable not found`** — Install mongosh, make sure it is on your `PATH`, or provide its location with `--mongosh-path /absolute/path/to/mongosh`.
 
 **Connection or server-selection errors** - Check the URI file or configured
-environment variable, authentication database, DNS, TLS options, and network/access-list
-rules. Confirm both endpoints are reachable. A successful mongos connection does
-not establish direct connectivity to the shard members used by stability checks.
-Do not move credentials into command-line arguments while debugging.
+environment variable for the failing cluster first. If you meant to check a
+sharded cluster, confirm the URI points to `mongos` and doesn't carry an old
+`replicaSet` option. Check that the hostnames resolve and that your machine can
+reach them; then check the authentication database, TLS settings, and network
+allowlist. Stability checks may need direct access to members even when the router
+is reachable. Keep credentials out of command-line arguments while debugging.
 
 **`Script timed out after 5m0s`** — A check ran longer than its timeout. For known-slow checks the default is already 20–60 minutes; bump globally with `--exec-timeout 90m` or disable entirely with `--exec-timeout 0`.
 
@@ -607,227 +638,10 @@ JSON. These are check failures, not successful empty results.
 their explanations; do not remove mongosync's temporary indexes manually. Use
 `--strict` after migration commit to check restored index definitions.
 
-**An output path fails** - Create its parent directory and confirm it is writable.
+**An output path fails** - Confirm that the current working directory is writable
+and that `cutover-readiness-output` is a directory, not a file. If it already
+exists, confirm that the folder and output files are writable.
 An existing JSON file does not prove that the Markdown or CSV outputs completed.
-
----
-
-## For Contributors
-
-Everything below this line is for people working **on** the tool, not just using it.
-
-### Project Layout
-
-```text
-migration-cutover-readiness-check/
-├─ main.go                         # Go runner
-├─ main_test.go                    # runner, security, and output regressions
-├─ tasks/                          # embedded mongosh mini-scripts (each one is a check)
-│  ├─ check_balancer.js            # destination balancer state
-│  ├─ check_free_disk_space.js     # destination free disk space
-│  ├─ check_cluster_stability.js   # destination member stability metrics
-│  ├─ chunk_distribution.js        # destination shard chunk/data balance
-│  ├─ index_count.js               # source vs destination index definitions
-│  ├─ orphans_check.js             # destination orphan-document metrics
-│  └─ storage_size.js              # source vs destination storage usage
-├─ testdata/                       # Node.js task regression tests, not embedded
-├─ go.mod
-├─ go.sum
-├─ .github/workflows/ci.yml         # tests, audits, builds, draft releases
-├─ LICENSE
-├─ THIRD_PARTY_NOTICES.md
-├─ out/                           # local generated reports (gitignored)
-└─ migration-cutover-readiness-check # compiled binary, if built locally (gitignored)
-```
-
-### Build from Source
-
-Requires Go 1.26.11 or later (enforced by `go.mod`). With the default
-`GOTOOLCHAIN=auto`, an older Go installation can download the required toolchain.
-With `GOTOOLCHAIN=local`, install a sufficiently recent compiler yourself; an older
-compiler is rejected rather than producing a binary with its vulnerable standard
-library. Keep the compiler updated as new security patches are released.
-
-From the repo root:
-
-```bash
-CGO_ENABLED=0 go build -mod=readonly -trimpath -o migration-cutover-readiness-check .
-```
-
-`-trimpath` removes local build paths, `-mod=readonly` prevents implicit dependency
-changes, and `CGO_ENABLED=0` avoids requiring a platform C toolchain or shared C
-libraries. Git build metadata is retained for provenance. These flags do not
-replace tests or vulnerability scans.
-
-To produce all four release binaries with the verified Go 1.26.11 toolchain:
-
-```bash
-GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -mod=readonly -trimpath -o dist/migration-cutover-readiness-check-darwin-arm64
-GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -mod=readonly -trimpath -o dist/migration-cutover-readiness-check-darwin-amd64
-GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -mod=readonly -trimpath -o dist/migration-cutover-readiness-check-linux-amd64
-GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -o dist/migration-cutover-readiness-check-linux-arm64
-cp LICENSE THIRD_PARTY_NOTICES.md dist/
-```
-
-Release outputs in `dist/` are gitignored. Verify the compiler embedded in each
-artifact with `go version -m dist/migration-cutover-readiness-check-darwin-arm64` (substitute the target).
-Before publishing, run both source and binary vulnerability scans:
-
-```bash
-go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
-go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -mode=binary dist/migration-cutover-readiness-check-darwin-arm64
-```
-
-Repeat the binary scan for every artifact. A source scan alone can use a different
-Go toolchain and miss vulnerabilities in an older built executable. Update the
-pinned compiler and scanner as patched releases become available. Cross-building
-does not replace runtime testing on each supported platform.
-
-### Tests
-
-```bash
-go test -race -count=1 ./...
-go vet ./...
-```
-
-Use Node.js 24 to match CI. The JavaScript suites cover index comparison,
-shard balance, cluster stability, and single-host/multi-host/SRV/IPv6 URI handling
-across all seven tasks. The Go suite invokes these suites but skips them when
-`node` is unavailable. To run them directly:
-
-```bash
-node --test testdata/*.test.js
-```
-
-These tests do not connect to MongoDB. Test fixtures live outside `tasks/` so they
-are not embedded as production checks.
-
-`TestThirdPartyNotices` checks the reviewed compiler version, production module
-versions for all four release targets, and retained upstream license/patent text.
-Compiler or dependency changes require a fresh notice review, including embedded
-data and source headers; the automated check is not a legal clearance decision.
-
-### CI and Releases
-
-The [CI workflow](.github/workflows/ci.yml) runs for pull requests, pushes to
-`main`, version tags matching `v*`, and manual dispatches:
-
-- Linux and macOS Intel jobs install the Go version from `go.mod` and Node.js 24, verify
-  module checksums and Go formatting, run the JavaScript tests explicitly, and run
-  `go test -race -count=1 ./...` and `go vet ./...`. Node.js is mandatory in CI.
-- The macOS test job uses `macos-15-intel` to avoid the ARM runner-capacity issue
-  encountered during initial CI activation. Both release architectures are still
-  built and scanned; ARM runtime coverage remains part of platform validation.
-- A separate job validates the workflow with actionlint and scans the source with
-  govulncheck. `GOTOOLCHAIN=local` keeps scans and builds on the selected compiler.
-- After those jobs pass, CI builds all four documented release targets, inspects
-  their compiler metadata, scans every binary, and uploads each passing artifact
-  with the project license and third-party notices for seven days.
-
-Actions are pinned to immutable commits. Jobs have read-only repository access
-except the tag-only draft-release job, which can create a release. Pull-request
-code does not receive release credentials. Keep the action pins, Go requirement,
-Node.js version, and pinned actionlint/govulncheck versions current.
-
-After the reviewed changes have passed CI on `main`, tag the intended commit with
-the version in `appVersion` in `main.go`. For example, for version `0.8.0`:
-
-```bash
-git tag v0.8.0
-git push origin v0.8.0
-```
-
-The tag runs the same checks and builds. Only if they pass does CI create a
-**draft** GitHub release containing the four binaries, `SHA256SUMS`, and generated
-release notes, plus the project `LICENSE` and `THIRD_PARTY_NOTICES.md` files.
-Checksums cover both notice files as well as the binaries. Review the notes and
-artifacts, then publish the draft manually after publication approval.
-Ordinary pushes, pull requests, and manual workflow runs never create a release.
-An existing release is not overwritten; resolve it explicitly before rerunning a
-failed release-creation job.
-
-To verify a downloaded artifact on macOS, download `SHA256SUMS` beside it and run
-`shasum -a 256 migration-cutover-readiness-check-darwin-arm64`, comparing the result with the matching
-entry in `SHA256SUMS`. Use the corresponding filename for other targets.
-
-Before publication, repository administrators should require
-both `Test` matrix checks, `Security and Workflow Checks`, and all four `Build`
-matrix checks in the `main` branch ruleset. Workflow files alone do not enable
-branch protection. These checks use mocked MongoDB responses; cross-building and
-unit tests do not replace live-cluster validation or runtime testing on every
-supported architecture.
-
-### How Tasks Are Executed
-
-The task scripts are embedded into the compiled binary with `embed.FS`. For each
-embedded task, the runner starts:
-
-```bash
-mongosh --nodb --quiet --norc
-```
-
-The runner writes a JSON-encoded bootstrap defining `SOURCE_URI`, `DEST_URI`,
-`WARN_THRESHOLD`, and `INDEX_COMPARISON_MODE`, followed by the embedded task source,
-to `mongosh` over stdin. No external task directory or URI-bearing path is used at
-runtime. The configured source/destination URI environment variables are removed
-from the child's environment.
-Each task should print exactly one JSON object on stdout. The runner extracts the
-first parseable JSON object from stdout and is tolerant of warm-up noise above it.
-
-### Writing a New Task
-
-Create `tasks/your_task.js`:
-
-```js
-// Injected by the runner: SOURCE_URI, DEST_URI, WARN_THRESHOLD
-(function () {
-  "use strict";
-
-  function safeConnect(uri) {
-    try {
-      return new Mongo(uri);
-    } catch (e) {
-      return { __error: e.message || String(e) };
-    }
-  }
-
-  const destConn = safeConnect(DEST_URI);
-  if (destConn.__error) {
-    print(JSON.stringify({
-      task: "your_task",
-      status: "ERROR",
-      message: "Destination: " + destConn.__error
-    }));
-    return;
-  }
-
-  try {
-    const data = {};
-    const status = "OK";
-    const message = "Short summary";
-    print(JSON.stringify({ task: "your_task", status, message, data }));
-  } catch (e) {
-    print(JSON.stringify({
-      task: "your_task",
-      status: "ERROR",
-      message: e.message || String(e)
-    }));
-  }
-})();
-```
-
-Drop it into `./tasks` and rebuild the binary. Task scripts are embedded at build time,
-so changing a script without rebuilding does not change the binary's behavior.
-
-If your script is expected to be unusually slow on large clusters (e.g. catalog scans across thousands of namespaces), add a tuned default to `perScriptTimeout` in `main.go`. Users without `--exec-timeout` set will then get the right default automatically.
-
-### Versioning Convention
-
-During the pre-1.0 series, incompatible CLI or output changes increment the minor
-version and are documented explicitly. For stable releases:
-
-- Minor version (`1.1.0`) — runner behavior changes in `main.go`.
-- Major version (`2.0.0`) — breaking CLI or output changes.
 
 ## License
 
@@ -839,3 +653,10 @@ licenses and attribution requirements.
 for linked Go modules, Unicode data, and the Go runtime/standard library. Include
 both `LICENSE` and `THIRD_PARTY_NOTICES.md` whenever redistributing binaries,
 including locally built copies. External tools such as mongosh are not bundled.
+
+## Disclaimer
+
+This tool is provided as is, without warranties. See sections 7 and 8 of the
+[Apache License, Version 2.0](LICENSE) for the warranty disclaimer and limits
+of liability. Test the tool in a representative non-production environment
+and review its findings before using them to make a cutover decision.
