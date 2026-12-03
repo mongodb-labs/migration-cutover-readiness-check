@@ -27,7 +27,7 @@ import (
 	"golang.org/x/term"
 )
 
-const appVersion = "0.9.0"
+const appVersion = "1.0.0"
 const appName = "migration-cutover-readiness-check"
 const outputDirectory = "cutover-readiness-output"
 
