@@ -28,6 +28,7 @@ package-lock.json
 /index_details.md
 /out/
 /cutover-readiness-output/
+/metrics/
 /*.log
 
 # Editor
@@ -37,10 +38,15 @@ package-lock.json
 *.swo
 *~
 
+# Internal documentation
+/CONTRIBUTING.internal.md
+
 # Environment / secrets
 .env
 .env.*
 config.local.*
 destination-uri
+destination-uri-*
 source-uri
+source-uri-*
 mongosync*

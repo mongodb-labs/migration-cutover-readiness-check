@@ -1158,7 +1158,7 @@ case "$FAKE_MODE" in
   failed) exit 7 ;;
   empty) exit 0 ;;
   malformed) printf '%s\n' '{"task":"fake_task","status":}' ;;
-	non-json) printf '%s\n' "$FAKE_STDOUT" ;;
+	non-json|repl-error) printf '%s\n' "$FAKE_STDOUT" ;;
 esac
 `
 	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
@@ -1182,11 +1182,15 @@ esac
 			{"empty", "mongosh produced no output"},
 			{"malformed", "Failed to parse script JSON output"},
 			{"non-json", "Script did not return JSON"},
+			{"repl-error", "Script did not return JSON"},
 			{"timeout", "Script timed out"},
 		} {
 			t.Run(credential.name+"/"+failure.mode, func(t *testing.T) {
 				t.Setenv("FAKE_STDERR", strings.Repeat("diagnostic context ", 40)+credential.uri+"\nconnection failed")
 				t.Setenv("FAKE_STDOUT", "connection failed: "+credential.uri)
+				if failure.mode == "repl-error" {
+					t.Setenv("FAKE_STDOUT", strings.Repeat("> \n", 15)+strings.Repeat("| ", 400)+"Uncaught \rMongoServerSelectionError: Server selection timed out after 30000 ms: "+credential.uri+"\n> ")
+				}
 				t.Setenv("FAKE_MODE", failure.mode)
 				logPath := filepath.Join(t.TempDir(), "test.log")
 				logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
@@ -1209,6 +1213,15 @@ esac
 				}
 				if strings.Contains(result.Message, secretFragment) || strings.Contains(result.Raw, secretFragment) || strings.Contains(string(logOutput), secretFragment) {
 					t.Fatal("credential fragment survived output sanitization")
+				}
+				if failure.mode == "repl-error" {
+					preview, _, _ := strings.Cut(result.Message, " stderr: ")
+					if !strings.Contains(preview, "Uncaught MongoServerSelectionError: Server selection timed out after 30000 ms") || !strings.Contains(preview, credential.redacted) {
+						t.Fatalf("underlying shell error was hidden: %q", preview)
+					}
+					if strings.ContainsAny(preview, "\r\n") || strings.Contains(preview, "| |") {
+						t.Fatalf("shell prompts obscured diagnostic: %q", preview)
+					}
 				}
 				_, stderrTail, found := strings.Cut(result.Message, "stderr: ")
 				if !found || !strings.HasPrefix(stderrTail, "...") || len(stderrTail) > 403 {

@@ -622,10 +622,10 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 			}
 		} else {
 			snippet := scrubURIs(rawOut)
-			if len(snippet) > 200 {
-				snippet = snippet[:200] + "..."
+			if _, diagnostic, found := strings.Cut(snippet, "Uncaught "); found {
+				snippet = "Uncaught " + strings.Trim(diagnostic, " \t\r\n>")
 			}
-			msg := "Script did not return JSON. First bytes: " + snippet
+			msg := "Script did not return JSON. Last output: " + tailString(snippet, 400)
 			if stderrTail != "" {
 				msg += " stderr: " + stderrTail
 			}
