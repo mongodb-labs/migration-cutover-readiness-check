@@ -63,9 +63,8 @@ type JSONReport struct {
 // ---------------- Logger (plain text) ----------------
 
 type TextLogger struct {
-	mu   sync.Mutex
-	f    *os.File
-	Path string
+	mu sync.Mutex
+	f  *os.File
 }
 
 const privateFileMode = 0o600
@@ -103,7 +102,7 @@ func newTextLogger(path string) (*TextLogger, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &TextLogger{f: f, Path: path}, nil
+	return &TextLogger{f: f}, nil
 }
 func (l *TextLogger) Close() error { l.mu.Lock(); defer l.mu.Unlock(); return l.f.Close() }
 func (l *TextLogger) log(level, msg string, fields map[string]any) {
@@ -393,12 +392,6 @@ func readEmbeddedTasks() ([]embeddedTask, error) {
 	return tasks, nil
 }
 func writeJSON(path string, v any) error {
-	if path == "" {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetEscapeHTML(false)
-		enc.SetIndent("", "  ")
-		return enc.Encode(v)
-	}
 	bs, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
@@ -520,21 +513,6 @@ func tailString(s string, n int) string {
 	return "..." + s[len(s)-n:]
 }
 
-func runScript(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string, warnThreshold float64, execTimeout time.Duration) TaskResult {
-	scriptBody, err := os.ReadFile(scriptPath)
-	if err != nil {
-		tr := TaskResult{
-			Task:       filepath.Base(scriptPath),
-			Status:     "ERROR",
-			Message:    "Failed to read task script: " + err.Error(),
-			ScriptFile: filepath.Base(scriptPath),
-		}
-		l.Error("read script failed", map[string]any{"file": scriptPath, "error": err.Error()})
-		return tr
-	}
-	return runScriptBody(l, mongoshPath, scriptPath, sourceURI, destURI, warnThreshold, execTimeout, scriptBody, "mongosync-precommit")
-}
-
 func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI string, warnThreshold float64, execTimeout time.Duration, scriptBody []byte, indexMode string) TaskResult {
 	// JSON-marshal URIs so any character (quotes, backslashes, unicode) becomes a
 	// strictly valid JS string literal — safer than fmt's %q for cross-language
@@ -634,9 +612,6 @@ func runScriptBody(l *TextLogger, mongoshPath, scriptPath, sourceURI, destURI st
 		}
 	} else {
 		msg := "mongosh produced no output"
-		if runErr != nil {
-			msg += "; process failed: " + runErr.Error()
-		}
 		if stderrTail != "" {
 			msg += "; stderr: " + stderrTail
 		}
@@ -953,12 +928,7 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 			notOK = append(notOK, r)
 		}
 	}
-	jsonHint := firstNonEmpty(jsonPath, filepath.Join(outputDirectory, appName+"_report.json"))
-	indexPath := filepath.Join(filepath.Dir(jsonHint), "index_details.md")
-	csvHint := csvPath
-	if strings.TrimSpace(csvHint) == "" {
-		csvHint = "(not requested)"
-	}
+	indexPath := filepath.Join(filepath.Dir(jsonPath), "index_details.md")
 
 	if warnCnt == 0 && errCnt == 0 {
 		if total == 0 {
@@ -966,13 +936,7 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 		} else {
 			fmt.Fprintf(writer, "\n All %d applicable checks passed. Confirm migration completion before cutover.\n", total)
 		}
-		fmt.Fprintf(writer, "   JSON: %s\n", jsonHint)
-		if summaryPath != "" {
-			fmt.Fprintf(writer, "   Markdown: %s\n", summaryPath)
-		}
-		if csvPath != "" {
-			fmt.Fprintf(writer, "   CSV : %s\n", csvHint)
-		}
+		fmt.Fprintf(writer, "   JSON: %s\n   Markdown: %s\n   CSV : %s\n", jsonPath, summaryPath, csvPath)
 		if hasIndexDetails {
 			fmt.Fprintf(writer, "   Index MD: %s\n", indexPath)
 		}
@@ -982,13 +946,7 @@ func printTerminalSummary(writer io.Writer, results []TaskResult, jsonPath, csvP
 	for _, r := range notOK {
 		fmt.Fprintf(writer, "   - %s — %s: %s\n", r.Task, strings.ToUpper(r.Status), strings.TrimSpace(r.Message))
 	}
-	fmt.Fprintf(writer, "\nSee details:\n   JSON report : %s\n", jsonHint)
-	if summaryPath != "" {
-		fmt.Fprintf(writer, "   Summary MD  : %s\n", summaryPath)
-	}
-	if csvPath != "" {
-		fmt.Fprintf(writer, "   Summary CSV : %s\n", csvHint)
-	}
+	fmt.Fprintf(writer, "\nSee details:\n   JSON report : %s\n   Summary MD  : %s\n   Summary CSV : %s\n", jsonPath, summaryPath, csvPath)
 	if hasIndexDetails {
 		fmt.Fprintf(writer, "   Index MD    : %s\n", indexPath)
 	}
@@ -1070,10 +1028,10 @@ func run() int {
 	}
 	defer logger.Close()
 
-	fmt.Fprintf(os.Stderr, "Logging to %s\n", logger.Path)
+	fmt.Fprintf(os.Stderr, "Logging to %s\n", logPath)
 	logger.Info("starting "+appName, map[string]any{
 		"version": appVersion, "taskSource": "embedded", "warnThreshold": *warnThreshold, "indexMode": indexMode,
-		"jsonOut": outFile, "csvOut": csvOut, "summaryOut": summaryOut, "logFile": logger.Path,
+		"jsonOut": outFile, "csvOut": csvOut, "summaryOut": summaryOut, "logFile": logPath,
 	})
 	logger.Debug("uri inputs", map[string]any{"source": sourceURIMethod, "destination": destURIMethod})
 
@@ -1157,11 +1115,4 @@ func run() int {
 	logger.Info("printed terminal verdict", nil)
 	logger.Info("done", nil)
 	return resultsExitCode(results)
-}
-
-func firstNonEmpty(a, b string) string {
-	if strings.TrimSpace(a) != "" {
-		return a
-	}
-	return b
 }

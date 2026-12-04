@@ -1197,7 +1197,7 @@ esac
 				if err != nil {
 					t.Fatal(err)
 				}
-				logger := &TextLogger{f: logFile, Path: logPath}
+				logger := &TextLogger{f: logFile}
 				defer logger.Close()
 				timeout := 5 * time.Second
 				if failure.mode == "timeout" {
@@ -1244,7 +1244,8 @@ func TestRunScriptKeepsCredentialsOutOfChildMetadata(t *testing.T) {
 	argsPath := filepath.Join(tempDir, "args")
 	taskCapturePath := filepath.Join(tempDir, "task-input")
 	helperPath := filepath.Join(tempDir, "fake-mongosh")
-	taskPath := filepath.Join(tempDir, "task.js")
+	const taskPath = "tasks/test.js"
+	const taskBody = `print(JSON.stringify({task: "unused"}));`
 	logPath := filepath.Join(tempDir, "test.log")
 
 	helper := `#!/bin/sh
@@ -1263,14 +1264,11 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 	if err := os.WriteFile(helperPath, []byte(helper), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(taskPath, []byte(`print(JSON.stringify({task: "unused"}));`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	logger := &TextLogger{f: logFile, Path: logPath}
+	logger := &TextLogger{f: logFile}
 	defer logger.Close()
 
 	const sourceURI = "mongodb://source-user:source-secret@source.example/admin"
@@ -1280,9 +1278,9 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 	t.Setenv("CAPTURE_ARGS", argsPath)
 	t.Setenv("CAPTURE_TASK", taskCapturePath)
 
-	result := runScript(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second)
+	result := runScriptBody(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second, []byte(taskBody), "mongosync-precommit")
 	if result.Status != "OK" {
-		t.Fatalf("runScript returned %s: %s", result.Status, result.Message)
+		t.Fatalf("runScriptBody returned %s: %s", result.Status, result.Message)
 	}
 
 	args, err := os.ReadFile(argsPath)
@@ -1308,14 +1306,14 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 	if !strings.Contains(taskText, `var DEST_URI="mongodb://dest-user:dest-secret@dest.example/admin";`) {
 		t.Fatal("destination URI was not delivered through stdin")
 	}
-	if !strings.Contains(taskText, `print(JSON.stringify({task: "unused"}));`) {
+	if !strings.Contains(taskText, taskBody) {
 		t.Fatal("task body was not delivered through stdin")
 	}
 	if !strings.Contains(taskText, `var INDEX_COMPARISON_MODE="mongosync-precommit";`) {
 		t.Fatal("default index comparison mode was not delivered through stdin")
 	}
 
-	result = runScriptBody(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second, []byte(`print(JSON.stringify({task: "unused"}));`), "strict")
+	result = runScriptBody(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second, []byte(taskBody), "strict")
 	if result.Status != "OK" {
 		t.Fatalf("runScriptBody returned %s: %s", result.Status, result.Message)
 	}
@@ -1337,7 +1335,7 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 		{"ipv6-to-srv", "mongodb://source-user:source-secret@[2001:db8::1]:27017,[2001:db8::2]:27018/application?tls=false", "mongodb+srv://dest-user:dest-secret@destination.example/application"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			result := runScript(logger, helperPath, taskPath, testCase.source, testCase.dest, 0.25, 5*time.Second)
+			result := runScriptBody(logger, helperPath, taskPath, testCase.source, testCase.dest, 0.25, 5*time.Second, []byte(taskBody), "mongosync-precommit")
 			if result.Status != "OK" {
 				t.Fatalf("URI delivery failed: %s", result.Status)
 			}
@@ -1371,7 +1369,7 @@ printf '%s\n' '{"task":"fake_task","status":"OK","message":"completed"}'
 	}
 
 	t.Setenv("FAKE_MONGOSH_FAIL", "1")
-	failed := runScript(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second)
+	failed := runScriptBody(logger, helperPath, taskPath, sourceURI, destURI, 0.25, 5*time.Second, []byte(taskBody), "mongosync-precommit")
 	if failed.Status != "ERROR" || !strings.Contains(failed.Message, "mongosh process failed") {
 		t.Fatalf("non-zero mongosh exit was not reported as ERROR: %s: %s", failed.Status, failed.Message)
 	}
